@@ -203,77 +203,102 @@ inline fn multiply(src1: []const f32, src2: []const f32, dst: []f32, stride: u32
     }
 }
 
-fn blurH(srcp: []const f32, dstp: []f32, kernel: [K_SIZE]f32, w: i32) void {
+const KERNEL = [K_SIZE]f32{
+    0.0076144188642501831054687500,
+    0.0360749699175357818603515625,
+    0.1095860823988914489746093750,
+    0.2134445458650588989257812500,
+    0.2665599882602691650390625000,
+    0.2134445458650588989257812500,
+    0.1095860823988914489746093750,
+    0.0360749699175357818603515625,
+    0.0076144188642501831054687500,
+};
+
+/// One output sample of the 9-tap blur, for f32 or a vector of f32.
+/// The kernel is symmetric, so mirrored taps are added first and share a
+/// multiply: 5 fused multiply-adds instead of 9 multiplies and 8 adds.
+inline fn convolve(comptime T: type, taps: [K_SIZE]T) T {
+    const coeff = struct {
+        inline fn of(comptime k: usize) T {
+            return if (@typeInfo(T) == .vector) @splat(KERNEL[k]) else KERNEL[k];
+        }
+    }.of;
+    comptime for (0..RADIUS) |k| std.debug.assert(KERNEL[k] == KERNEL[K_SIZE - 1 - k]);
+
+    var acc: T = coeff(RADIUS) * taps[RADIUS];
+    inline for (0..RADIUS) |k|
+        acc = @mulAdd(T, coeff(k), taps[k] + taps[K_SIZE - 1 - k], acc);
+    return acc;
+}
+
+fn blurH(srcp: []const f32, dstp: []f32, w: i32) void {
+    // left edge, and the right edge below: taps past the border are mirrored
     var j: i32 = 0;
-    while (j < @min(w, RADIUS)) : (j += 1) {
-        const dist_from_right: i32 = w - 1 - j;
-        var sum: f32 = 0.0;
-        var k: i32 = 0;
-        while (k < RADIUS) : (k += 1) {
-            const idx: i32 = if (j < RADIUS - k) @min(RADIUS - k - j, w - 1) else (j - RADIUS + k);
-            sum += kernel[@intCast(k)] * srcp[@intCast(idx)];
-        }
-        k = RADIUS;
-        while (k < K_SIZE) : (k += 1) {
-            const idx: i32 = if (dist_from_right < k - RADIUS) (j - @min(k - RADIUS - dist_from_right, j)) else (j - RADIUS + k);
-            sum += kernel[@intCast(k)] * srcp[@intCast(idx)];
-        }
-        dstp[@intCast(j)] = sum;
-    }
+    while (j < @min(w, RADIUS)) : (j += 1)
+        dstp[@intCast(j)] = convolve(f32, mirroredTaps(srcp, j, w));
 
     const interior_end: usize = @intCast(w - @min(w, RADIUS));
     var ju: usize = RADIUS;
     while (ju + VEC_LEN <= interior_end) : (ju += VEC_LEN) {
-        var sum: F32x8 = @splat(0.0);
-        inline for (0..K_SIZE) |k|
-            sum += @as(F32x8, @splat(kernel[k])) * loadF32x8(srcp, ju + k - RADIUS);
-        storeF32x8(dstp, ju, sum);
+        var taps: [K_SIZE]F32x8 = undefined;
+        inline for (0..K_SIZE) |k| taps[k] = loadF32x8(srcp, ju + k - RADIUS);
+        storeF32x8(dstp, ju, convolve(F32x8, taps));
     }
 
     j = @intCast(ju);
     while (j < w - @min(w, RADIUS)) : (j += 1) {
-        var sum: f32 = 0.0;
-        var k: i32 = 0;
-        while (k < K_SIZE) : (k += 1) {
-            sum += kernel[@intCast(k)] * srcp[@intCast(j - RADIUS + k)];
-        }
-        dstp[@intCast(j)] = sum;
+        const first: usize = @intCast(j - RADIUS);
+        var taps: [K_SIZE]f32 = undefined;
+        inline for (0..K_SIZE) |k| taps[k] = srcp[first + k];
+        dstp[@intCast(j)] = convolve(f32, taps);
     }
 
     j = @max(RADIUS, w - @min(w, RADIUS));
+    while (j < w) : (j += 1)
+        dstp[@intCast(j)] = convolve(f32, mirroredTaps(srcp, j, w));
+}
+
+inline fn mirroredTaps(srcp: []const f32, j: i32, w: i32) [K_SIZE]f32 {
+    const dist_from_right: i32 = w - 1 - j;
+    var taps: [K_SIZE]f32 = undefined;
+    inline for (0..K_SIZE) |ku| {
+        const k: i32 = ku;
+        const idx: i32 = if (k < RADIUS)
+            (if (j < RADIUS - k) @min(RADIUS - k - j, w - 1) else (j - RADIUS + k))
+        else
+            (if (dist_from_right < k - RADIUS) (j - @min(k - RADIUS - dist_from_right, j)) else (j - RADIUS + k));
+        taps[ku] = srcp[@intCast(idx)];
+    }
+    return taps;
+}
+
+inline fn blurV(src: [K_SIZE][]const f32, dstp: []f32, w: u32) void {
+    var j: usize = 0;
+    while (j + VEC_LEN <= w) : (j += VEC_LEN) {
+        var taps: [K_SIZE]F32x8 = undefined;
+        inline for (0..K_SIZE) |k| taps[k] = loadF32x8(src[k], j);
+        storeF32x8(dstp, j, convolve(F32x8, taps));
+    }
     while (j < w) : (j += 1) {
-        const dist_from_right: i32 = w - 1 - j;
-        var sum: f32 = 0.0;
-        var k: i32 = 0;
-        while (k < RADIUS) : (k += 1) {
-            const idx: i32 = if (j < RADIUS - k) @min(RADIUS - k - j, w - 1) else (j - RADIUS + k);
-            sum += kernel[@intCast(k)] * srcp[@intCast(idx)];
-        }
-        k = RADIUS;
-        while (k < K_SIZE) : (k += 1) {
-            const idx: i32 = if (dist_from_right < k - RADIUS) (j - @min(k - RADIUS - dist_from_right, j)) else (j - RADIUS + k);
-            sum += kernel[@intCast(k)] * srcp[@intCast(idx)];
-        }
-        dstp[@intCast(j)] = sum;
+        var taps: [K_SIZE]f32 = undefined;
+        inline for (0..K_SIZE) |k| taps[k] = src[k][j];
+        dstp[j] = convolve(f32, taps);
     }
 }
 
-inline fn blurV(src: anytype, dstp: []f32, kernel: [K_SIZE]f32, w: u32) void {
-    var j: usize = 0;
-    while (j + VEC_LEN <= w) : (j += VEC_LEN) {
-        var accum: F32x8 = @splat(0.0);
-        inline for (0..K_SIZE) |k|
-            accum += @as(F32x8, @splat(kernel[k])) * loadF32x8(src[k], j);
-        storeF32x8(dstp, j, accum);
+test convolve {
+    // a flat signal stays flat, and the vector and scalar paths agree
+    const flat: [K_SIZE]f32 = @splat(0.75);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.75), convolve(f32, flat), 1e-6);
+    var taps: [K_SIZE]f32 = undefined;
+    var vtaps: [K_SIZE]F32x8 = undefined;
+    for (&taps, &vtaps, 0..) |*t, *v, k| {
+        t.* = @floatFromInt(k * k + 1);
+        v.* = @splat(t.*);
     }
-    while (j < w) : (j += 1) {
-        var accum: f32 = 0.0;
-        var k: u32 = 0;
-        while (k < K_SIZE) : (k += 1) {
-            accum += kernel[k] * @as(f32, @floatCast(src[k][j]));
-        }
-        dstp[j] = accum;
-    }
+    const lanes: [VEC_LEN]f32 = convolve(F32x8, vtaps);
+    try std.testing.expectEqual(convolve(f32, taps), lanes[0]);
 }
 
 /// Where the rows of one plane live: contiguous from image row `row0`, or in a
@@ -294,17 +319,6 @@ const RowSource = struct {
 /// `src` must hold rows y0-RADIUS..y1+RADIUS (clipped to the image).
 /// `dst` receives the rows starting at index 0.
 inline fn blurRows(src: RowSource, dst: []f32, stride: u32, w: u32, h: u32, y0: u32, y1: u32, tmp_row: []f32) void {
-    const kernel = [K_SIZE]f32{
-        0.0076144188642501831054687500,
-        0.0360749699175357818603515625,
-        0.1095860823988914489746093750,
-        0.2134445458650588989257812500,
-        0.2665599882602691650390625000,
-        0.2134445458650588989257812500,
-        0.1095860823988914489746093750,
-        0.0360749699175357818603515625,
-        0.0076144188642501831054687500,
-    };
     var i: i32 = @bitCast(y0);
     const ih: i32 = @bitCast(h);
     while (i < @as(i32, @bitCast(y1))) : (i += 1) {
@@ -329,8 +343,8 @@ inline fn blurRows(src: RowSource, dst: []f32, stride: u32, w: u32, h: u32, y0: 
             srcp_rows[@intCast(k)] = src.row(urow);
         }
 
-        blurV(srcp_rows, tmp_row, kernel, w);
-        blurH(tmp_row, dstp_row, kernel, @intCast(w));
+        blurV(srcp_rows, tmp_row, w);
+        blurH(tmp_row, dstp_row, @intCast(w));
     }
 }
 
