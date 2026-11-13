@@ -747,6 +747,21 @@ inline fn score(plane_avg_ssim: [6][6]f64, plane_avg_edge: [6][12]f64) f64 {
     return ssim_accum;
 }
 
+/// Splits 16 consecutive samples into the 8 even-indexed and the 8 odd-indexed ones.
+inline fn deinterleave(lo: F32x8, hi: F32x8) [2]F32x8 {
+    const even = [VEC_LEN]i32{ 0, 2, 4, 6, ~@as(i32, 0), ~@as(i32, 2), ~@as(i32, 4), ~@as(i32, 6) };
+    const odd = [VEC_LEN]i32{ 1, 3, 5, 7, ~@as(i32, 1), ~@as(i32, 3), ~@as(i32, 5), ~@as(i32, 7) };
+    return .{ @shuffle(f32, lo, hi, even), @shuffle(f32, lo, hi, odd) };
+}
+
+test deinterleave {
+    const lo: F32x8 = .{ 0, 1, 2, 3, 4, 5, 6, 7 };
+    const hi: F32x8 = .{ 8, 9, 10, 11, 12, 13, 14, 15 };
+    const parts = deinterleave(lo, hi);
+    try std.testing.expectEqual([VEC_LEN]f32{ 0, 2, 4, 6, 8, 10, 12, 14 }, @as([VEC_LEN]f32, parts[0]));
+    try std.testing.expectEqual([VEC_LEN]f32{ 1, 3, 5, 7, 9, 11, 13, 15 }, @as([VEC_LEN]f32, parts[1]));
+}
+
 /// Writes output rows oy0..oy1 of the 2x box downscale of an `in_w` x `in_h` image.
 /// `src` starts at image row `src_row0`. `dst` may be the same planes as `src`
 /// when `src_row0` is 0: every output row lands behind the rows it is read from.
@@ -760,6 +775,19 @@ inline fn downscaleRows(src: [3][]const f32, src_row0: u32, src_stride: u32, in_
         while (oy < oy1) : (oy += 1) {
             const dstp = dst[plane][@as(usize, oy) * dst_stride ..];
             var ox: u32 = 0;
+
+            // 8 outputs at a time while all 16 source columns exist; same
+            // addition order as the scalar loop below. Each block is read in
+            // full before it is written, which keeps the in-place case valid.
+            const row0 = srcp[@as(usize, @min(oy * 2, in_h - 1) - src_row0) * src_stride ..];
+            const row1 = srcp[@as(usize, @min(oy * 2 + 1, in_h - 1) - src_row0) * src_stride ..];
+            while (@as(usize, ox) * 2 + 2 * VEC_LEN <= in_w) : (ox += VEC_LEN) {
+                const x: usize = @as(usize, ox) * 2;
+                const top = deinterleave(loadF32x8(row0, x), loadF32x8(row0, x + VEC_LEN));
+                const bottom = deinterleave(loadF32x8(row1, x), loadF32x8(row1, x + VEC_LEN));
+                storeF32x8(dstp, ox, (((top[0] + top[1]) + bottom[0]) + bottom[1]) * splat(normalize));
+            }
+
             while (ox < out_w) : (ox += 1) {
                 var sum: f32 = 0.0;
                 inline for (0..2) |iy| {
