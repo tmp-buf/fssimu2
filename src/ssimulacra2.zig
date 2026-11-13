@@ -22,7 +22,7 @@ const F64x4 = @Vector(4, f64);
 /// in strips of this many pixels so the working set stays in cache.
 const strip_budget_floats: usize = 16 * 1024;
 const MIN_STRIP_ROWS = 4;
-/// Rows the XYB window holds beyond one strip: a blur halo above and below,
+/// Rows the XYB ring holds beyond one strip: a blur halo above and below,
 /// plus one row to keep the rows produced so far even, plus one spare.
 const WIN_EXTRA_ROWS = 2 * RADIUS + 2;
 /// Rows of linear RGB produced at once beyond one strip (first strip: lower halo).
@@ -44,7 +44,7 @@ const StripBuffers = struct {
     prod: []f32,
     /// s11, s22, s12, mu1, mu2
     blurred: [5][]f32,
-    /// sliding window of XYB rows, per image
+    /// ring of the most recent XYB rows, per image
     win: [2][3][]f32,
     /// linear RGB rows of scale 0, per image
     lin: [2][3][]f32,
@@ -276,10 +276,24 @@ inline fn blurV(src: anytype, dstp: []f32, kernel: [K_SIZE]f32, w: u32) void {
     }
 }
 
+/// Where the rows of one plane live: contiguous from image row `row0`, or in a
+/// ring of `ring_rows` rows where image row r sits in slot `r % ring_rows`.
+const RowSource = struct {
+    data: []const f32,
+    stride: u32,
+    row0: u32 = 0,
+    ring_rows: u32 = 0,
+
+    inline fn row(self: RowSource, r: u32) []const f32 {
+        const index = if (self.ring_rows != 0) r % self.ring_rows else r - self.row0;
+        return self.data[@as(usize, index) * self.stride ..];
+    }
+};
+
 /// Blurs output rows y0..y1 of an image that is `h` rows tall.
-/// `src` starts at image row `src_row0` and must cover rows y0-RADIUS..y1+RADIUS
-/// (clipped to the image). `dst` receives the rows starting at index 0.
-inline fn blurRows(src: []const f32, src_row0: u32, dst: []f32, stride: u32, w: u32, h: u32, y0: u32, y1: u32, tmp_row: []f32) void {
+/// `src` must hold rows y0-RADIUS..y1+RADIUS (clipped to the image).
+/// `dst` receives the rows starting at index 0.
+inline fn blurRows(src: RowSource, dst: []f32, stride: u32, w: u32, h: u32, y0: u32, y1: u32, tmp_row: []f32) void {
     const kernel = [K_SIZE]f32{
         0.0076144188642501831054687500,
         0.0360749699175357818603515625,
@@ -303,7 +317,7 @@ inline fn blurRows(src: []const f32, src_row0: u32, dst: []f32, stride: u32, w: 
         while (k < RADIUS) : (k += 1) {
             const row: i32 = if (i < RADIUS - k) (@min(RADIUS - k - i, ih - 1)) else (i - RADIUS + k);
             const urow: u32 = @bitCast(row);
-            srcp_rows[@intCast(k)] = src[((urow - src_row0) * stride)..];
+            srcp_rows[@intCast(k)] = src.row(urow);
         }
         k = RADIUS;
         while (k < K_SIZE) : (k += 1) {
@@ -312,7 +326,7 @@ inline fn blurRows(src: []const f32, src_row0: u32, dst: []f32, stride: u32, w: 
             else
                 (i - RADIUS + k);
             const urow: u32 = @bitCast(row);
-            srcp_rows[@intCast(k)] = src[((urow - src_row0) * stride)..];
+            srcp_rows[@intCast(k)] = src.row(urow);
         }
 
         blurV(srcp_rows, tmp_row, kernel, w);
@@ -747,6 +761,34 @@ inline fn downscaleRows(src: [3][]const f32, src_row0: u32, src_stride: u32, in_
     }
 }
 
+/// Splits image rows `first..end` into runs that are contiguous in a ring of `ring_rows` rows.
+const RingRuns = struct {
+    row: u32,
+    end: u32,
+    ring_rows: u32,
+
+    const Run = struct { row: u32, slot: u32, len: u32 };
+
+    inline fn next(self: *RingRuns) ?Run {
+        if (self.row >= self.end) return null;
+        const slot = self.row % self.ring_rows;
+        const run: Run = .{ .row = self.row, .slot = slot, .len = @min(self.end - self.row, self.ring_rows - slot) };
+        self.row += run.len;
+        return run;
+    }
+};
+
+inline fn ringRuns(first: u32, end: u32, ring_rows: u32) RingRuns {
+    return .{ .row = first, .end = end, .ring_rows = ring_rows };
+}
+
+test RingRuns {
+    var runs = ringRuns(6, 13, 5);
+    try std.testing.expectEqual(RingRuns.Run{ .row = 6, .slot = 1, .len = 4 }, runs.next().?);
+    try std.testing.expectEqual(RingRuns.Run{ .row = 10, .slot = 0, .len = 3 }, runs.next().?);
+    try std.testing.expectEqual(null, runs.next());
+}
+
 inline fn rowsFrom(comptime T: type, planes: [3]T, offset: usize) [3]T {
     return .{ planes[0][offset..], planes[1][offset..], planes[2][offset..] };
 }
@@ -755,7 +797,7 @@ inline fn rowsFrom(comptime T: type, planes: [3]T, offset: usize) [3]T {
 ///
 /// Each scale is walked top to bottom in strips of rows. For every strip the
 /// rows it needs are produced on demand: linear RGB (from the bytes at scale 0,
-/// from the pyramid below that), then XYB into a sliding window, then the
+/// from the pyramid below that), then XYB into a ring of recent rows, then the
 /// next scale's rows by downscaling. Products, blurs and the maps live in
 /// strip-sized buffers. Nothing full-size is touched at scale 0, which keeps
 /// the work in cache and lets threads scale.
@@ -821,58 +863,47 @@ fn process(
         var ssim_sums: [3][2]f64 = std.mem.zeroes([3][2]f64);
         var edge_sums: [3][4]f64 = std.mem.zeroes([3][4]f64);
 
-        // the XYB window holds image rows win0..win1
-        var win0: u32 = 0;
-        var win1: u32 = 0;
+        // XYB rows live in a ring: image row r is in slot r % ring_rows.
+        // Rows 0..xyb_rows have been produced; a strip needs at most ring_rows of them.
+        const ring_rows = strip_rows + WIN_EXTRA_ROWS;
+        var xyb_rows: u32 = 0;
 
         var y0: u32 = 0;
         while (y0 < h2) : (y0 += strip_rows) {
             const y1 = @min(h2, y0 + strip_rows);
-            const rows = y1 - y0;
             // rows the blur reads for this strip
             const halo0 = y0 -| RADIUS;
             const halo1 = @min(h2, y1 + RADIUS);
-            const halo_rows = halo1 - halo0;
-
-            // drop window rows above the halo
-            if (halo0 > win0) {
-                const keep: usize = @as(usize, win1 - halo0) * stride2;
-                const shift: usize = @as(usize, halo0 - win0) * stride2;
-                for (bufs.win) |img| for (img) |plane| {
-                    std.mem.copyForwards(f32, plane[0..keep], plane[shift..][0..keep]);
-                };
-                win0 = halo0;
-            }
 
             // produce rows up to the lower halo, rounded up to an even row so the
             // downscale always has both of its source rows
             const ready = if (halo1 == h2) h2 else @min(h2, (halo1 + 1) & ~@as(u32, 1));
-            if (ready > win1) {
-                const new_rows = ready - win1;
-                const win_off: usize = @as(usize, win1 - win0) * stride2;
+            if (ready > xyb_rows) {
                 for (0..2) |img| {
                     var lin: [3][]const f32 = undefined;
                     var lin_row0: u32 = 0;
                     if (scale == 0) {
-                        const byte_off = @as(usize, win1) * w * channels;
-                        scl.sRGBInterleavedToPlanarLinear(inputs[img][byte_off..], bufs.lin[img], w, new_rows, channels);
+                        const byte_off = @as(usize, xyb_rows) * w * channels;
+                        scl.sRGBInterleavedToPlanarLinear(inputs[img][byte_off..], bufs.lin[img], w, ready - xyb_rows, channels);
                         lin = bufs.lin[img];
-                        lin_row0 = win1;
+                        lin_row0 = xyb_rows;
                     } else {
                         lin = pyr[img];
                     }
-                    const lin_off: usize = @as(usize, win1 - lin_row0) * stride2;
-                    toXYB(rowsFrom([]const f32, lin, lin_off), rowsFrom([]f32, bufs.win[img], win_off), stride2, w2, new_rows);
+                    var runs = ringRuns(xyb_rows, ready, ring_rows);
+                    while (runs.next()) |run| {
+                        const lin_off: usize = @as(usize, run.row - lin_row0) * stride2;
+                        const ring_off: usize = @as(usize, run.slot) * stride2;
+                        toXYB(rowsFrom([]const f32, lin, lin_off), rowsFrom([]f32, bufs.win[img], ring_off), stride2, w2, run.len);
+                    }
                     // at scale 0 this fills the pyramid; below that it shrinks it in place
                     if (scale < 5)
-                        downscaleRows(lin, lin_row0, stride2, w2, h2, pyr[img], next_stride, win1 / 2, (ready + 1) / 2);
+                        downscaleRows(lin, lin_row0, stride2, w2, h2, pyr[img], next_stride, xyb_rows / 2, (ready + 1) / 2);
                 }
-                win1 = ready;
+                xyb_rows = ready;
             }
 
-            const halo_off: usize = @as(usize, halo0 - win0) * stride2;
-            const off: usize = @as(usize, y0 - win0) * stride2;
-            const err_off: usize = @as(usize, y0) * stride2;
+            const prod: RowSource = .{ .data = tmpp3, .stride = stride2, .row0 = halo0 };
 
             for (0..3) |plane| {
                 const ssim_on = activeWeight(@intCast(plane), @intCast(scale), 0);
@@ -880,19 +911,24 @@ fn process(
                     activeWeight(@intCast(plane), @intCast(scale), 2);
                 const im1 = bufs.win[0][plane];
                 const im2 = bufs.win[1][plane];
+                const ring1: RowSource = .{ .data = im1, .stride = stride2, .ring_rows = ring_rows };
+                const ring2: RowSource = .{ .data = im2, .stride = stride2, .ring_rows = ring_rows };
 
                 if (ssim_on) {
-                    multiply(im1[halo_off..], im1[halo_off..], tmpp3, stride2, w2, halo_rows);
-                    blurRows(tmpp3, halo0, tmpps11, stride2, w2, h2, y0, y1, scratch);
-                    multiply(im2[halo_off..], im2[halo_off..], tmpp3, stride2, w2, halo_rows);
-                    blurRows(tmpp3, halo0, tmpps22, stride2, w2, h2, y0, y1, scratch);
-                    multiply(im1[halo_off..], im2[halo_off..], tmpp3, stride2, w2, halo_rows);
-                    blurRows(tmpp3, halo0, tmpps12, stride2, w2, h2, y0, y1, scratch);
+                    inline for (.{ .{ im1, im1, tmpps11 }, .{ im2, im2, tmpps22 }, .{ im1, im2, tmpps12 } }) |job| {
+                        var runs = ringRuns(halo0, halo1, ring_rows);
+                        while (runs.next()) |run| {
+                            const ring_off: usize = @as(usize, run.slot) * stride2;
+                            const prod_off: usize = @as(usize, run.row - halo0) * stride2;
+                            multiply(job[0][ring_off..], job[1][ring_off..], tmpp3[prod_off..], stride2, w2, run.len);
+                        }
+                        blurRows(prod, job[2], stride2, w2, h2, y0, y1, scratch);
+                    }
                 }
 
                 if (ssim_on or edge_on) {
-                    blurRows(im1, win0, tmppmu1, stride2, w2, h2, y0, y1, scratch);
-                    blurRows(im2, win0, tmppmu2, stride2, w2, h2, y0, y1, scratch);
+                    blurRows(ring1, tmppmu1, stride2, w2, h2, y0, y1, scratch);
+                    blurRows(ring2, tmppmu2, stride2, w2, h2, y0, y1, scratch);
                 }
 
                 if (ssim_on)
@@ -904,27 +940,33 @@ fn process(
                         tmppmu2,
                         stride2,
                         w2,
-                        rows,
+                        y1 - y0,
                         @intCast(plane),
                         &ssim_sums[plane],
-                        if (error_map != null) error_scale[err_off..] else null,
+                        if (error_map != null) error_scale[@as(usize, y0) * stride2 ..] else null,
                         scale,
                     );
 
-                if (edge_on)
-                    edgeMap(
-                        im1[off..],
-                        im2[off..],
-                        tmppmu1,
-                        tmppmu2,
-                        stride2,
-                        w2,
-                        rows,
-                        @intCast(plane),
-                        &edge_sums[plane],
-                        if (error_map != null) error_scale[err_off..] else null,
-                        @intCast(scale),
-                    );
+                if (edge_on) {
+                    var runs = ringRuns(y0, y1, ring_rows);
+                    while (runs.next()) |run| {
+                        const ring_off: usize = @as(usize, run.slot) * stride2;
+                        const strip_off: usize = @as(usize, run.row - y0) * stride2;
+                        edgeMap(
+                            im1[ring_off..],
+                            im2[ring_off..],
+                            tmppmu1[strip_off..],
+                            tmppmu2[strip_off..],
+                            stride2,
+                            w2,
+                            run.len,
+                            @intCast(plane),
+                            &edge_sums[plane],
+                            if (error_map != null) error_scale[@as(usize, run.row) * stride2 ..] else null,
+                            @intCast(scale),
+                        );
+                    }
+                }
             }
         }
 
