@@ -177,6 +177,47 @@ pub fn computeSsimu2(
     return computeSsimu2WithWorkspace(&workspace, reference, distorted, width, height, channels, error_map);
 }
 
+/// Images smaller than this are scored on one thread: starting a thread costs more than it saves.
+const PARALLEL_MIN_PIXELS = 256 * 256;
+
+/// Same result as `computeSsimu2`, using two threads: scale 0 is scored on the
+/// calling thread and scales 1-5 on a second one. No error map.
+pub fn computeSsimu2Parallel(
+    allocator: std.mem.Allocator,
+    reference: []const u8,
+    distorted: []const u8,
+    width: u32,
+    height: u32,
+    channels: u32,
+) Ssimu2Error!f64 {
+    const pixels = @as(usize, width) * @as(usize, height);
+    if (pixels < PARALLEL_MIN_PIXELS)
+        return computeSsimu2(allocator, reference, distorted, width, height, channels, null);
+    if (channels != 3 and channels != 4) return Ssimu2Error.InvalidChannelCount;
+    std.debug.assert(reference.len >= pixels * channels);
+    std.debug.assert(distorted.len >= pixels * channels);
+
+    var ws0 = try Workspace.init(allocator, width, height);
+    defer ws0.deinit();
+    var ws1 = try Workspace.init(allocator, width, height);
+    defer ws1.deinit();
+
+    var plane_avg_ssim: [6][6]f64 = std.mem.zeroes([6][6]f64);
+    var plane_avg_edge: [6][12]f64 = std.mem.zeroes([6][12]f64);
+
+    const lower_scales = std.Thread.spawn(.{}, processScales, .{
+        &ws1, reference, distorted, width, height, channels, 1, 6, false, &plane_avg_ssim, &plane_avg_edge,
+    }) catch {
+        // no thread available: do everything here
+        processScales(&ws0, reference, distorted, width, height, channels, 0, 6, false, &plane_avg_ssim, &plane_avg_edge);
+        return score(plane_avg_ssim, plane_avg_edge);
+    };
+    processScales(&ws0, reference, distorted, width, height, channels, 0, 1, false, &plane_avg_ssim, &plane_avg_edge);
+    lower_scales.join();
+
+    return score(plane_avg_ssim, plane_avg_edge);
+}
+
 inline fn loadF32x8(src: []const f32, index: usize) F32x8 {
     return @as(*align(1) const F32x8, @ptrCast(src.ptr + index)).*;
 }
@@ -843,15 +884,27 @@ inline fn rowsFrom(comptime T: type, planes: [3]T, offset: usize) [3]T {
 /// next scale's rows by downscaling. Products, blurs and the maps live in
 /// strip-sized buffers. Nothing full-size is touched at scale 0, which keeps
 /// the work in cache and lets threads scale.
-fn process(
+///
+/// Only scales `first_scale..end_scale` are scored; their averages are written
+/// to the matching rows of `plane_avg_ssim` and `plane_avg_edge`. Scales are
+/// independent once their input rows exist, so two calls with disjoint ranges
+/// can run on two threads, each with its own workspace. `first_scale` must be
+/// 0 or 1. The error map needs every scale: `with_error_map` requires 0..6.
+fn processScales(
     ws: *Workspace,
     reference: []const u8,
     distorted: []const u8,
     w: u32,
     h: u32,
     channels: u32,
-    error_map: ?[]u32,
-) f64 {
+    first_scale: u32,
+    end_scale: u32,
+    with_error_map: bool,
+    plane_avg_ssim: *[6][6]f64,
+    plane_avg_edge: *[6][12]f64,
+) void {
+    std.debug.assert(first_scale <= 1 and first_scale < end_scale and end_scale <= 6);
+    std.debug.assert(!with_error_map or (first_scale == 0 and end_scale == 6));
     const stride = w;
     const wh: usize = @as(usize, stride) * h;
     const scratch = ws.scratch;
@@ -866,28 +919,41 @@ fn process(
 
     var error_accum: []f32 = undefined;
     var error_scale: []f32 = undefined;
-    if (error_map != null) {
+    if (with_error_map) {
         error_accum = ws.err[0..wh];
         error_scale = ws.err[wh..][0..wh];
     }
 
-    var plane_avg_ssim: [6][6]f64 = std.mem.zeroes([6][6]f64);
-    var plane_avg_edge: [6][12]f64 = std.mem.zeroes([6][12]f64);
+    if (first_scale == 1) {
+        // scale 0 is scored elsewhere: build scale 1 straight from the bytes
+        const rows_per_pass = @max(2, stripRows(stride, h) & ~@as(u32, 1));
+        var row: u32 = 0;
+        while (row < h) : (row += rows_per_pass) {
+            const end = @min(h, row + rows_per_pass);
+            for (0..2) |img| {
+                const byte_off = @as(usize, row) * w * channels;
+                scl.sRGBInterleavedToPlanarLinear(inputs[img][byte_off..], bufs.lin[img], w, end - row, channels);
+                downscaleRows(bufs.lin[img], row, stride, w, h, pyr[img], @divTrunc((stride + 1), 2), row / 2, (end + 1) / 2);
+            }
+        }
+    }
+
     var stride2 = stride;
     var w2 = w;
     var h2 = h;
 
     var scale: u32 = 0;
-    while (scale < 6) : (scale += 1) {
+    while (scale < end_scale) : (scale += 1) {
         if (scale > 0) {
             // these rows were produced while the previous scale was processed
             stride2 = @divTrunc((stride2 + 1), 2);
             w2 = @divTrunc((w2 + 1), 2);
             h2 = @divTrunc((h2 + 1), 2);
         }
+        if (scale < first_scale) continue;
         const next_stride = @divTrunc((stride2 + 1), 2);
 
-        if (error_map != null) {
+        if (with_error_map) {
             const current_wh = stride2 * h2;
             @memset(error_scale[0..current_wh], 0.0);
         }
@@ -939,7 +1005,7 @@ fn process(
                         toXYB(rowsFrom([]const f32, lin, lin_off), rowsFrom([]f32, bufs.win[img], ring_off), stride2, w2, run.len);
                     }
                     // at scale 0 this fills the pyramid; below that it shrinks it in place
-                    if (scale < 5)
+                    if (scale + 1 < end_scale)
                         downscaleRows(lin, lin_row0, stride2, w2, h2, pyr[img], next_stride, xyb_rows / 2, (ready + 1) / 2);
                 }
                 xyb_rows = ready;
@@ -985,7 +1051,7 @@ fn process(
                         y1 - y0,
                         @intCast(plane),
                         &ssim_sums[plane],
-                        if (error_map != null) error_scale[@as(usize, y0) * stride2 ..] else null,
+                        if (with_error_map) error_scale[@as(usize, y0) * stride2 ..] else null,
                         scale,
                     );
 
@@ -1004,7 +1070,7 @@ fn process(
                             run.len,
                             @intCast(plane),
                             &edge_sums[plane],
-                            if (error_map != null) error_scale[@as(usize, run.row) * stride2 ..] else null,
+                            if (with_error_map) error_scale[@as(usize, run.row) * stride2 ..] else null,
                             @intCast(scale),
                         );
                     }
@@ -1022,7 +1088,7 @@ fn process(
             }
         }
 
-        if (error_map != null) {
+        if (with_error_map) {
             if (scale == 0)
                 @memcpy(error_accum, error_scale)
             else if (scale < 3)
@@ -1030,8 +1096,23 @@ fn process(
         }
     }
 
+}
+
+fn process(
+    ws: *Workspace,
+    reference: []const u8,
+    distorted: []const u8,
+    w: u32,
+    h: u32,
+    channels: u32,
+    error_map: ?[]u32,
+) f64 {
+    var plane_avg_ssim: [6][6]f64 = std.mem.zeroes([6][6]f64);
+    var plane_avg_edge: [6][12]f64 = std.mem.zeroes([6][12]f64);
+    processScales(ws, reference, distorted, w, h, channels, 0, 6, error_map != null, &plane_avg_ssim, &plane_avg_edge);
+
     if (error_map) |emap|
-        err_map.generateErrorMap(error_accum, emap, stride, w, h);
+        err_map.generateErrorMap(ws.err[0 .. @as(usize, w) * h], emap, w, w, h);
 
     return score(plane_avg_ssim, plane_avg_edge);
 }

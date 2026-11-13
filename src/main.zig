@@ -451,10 +451,35 @@ pub fn main(proc_init: std.process.Init) !void {
         return;
     }
 
-    var ref_image = try io.loadImage(allocator, proc_init.io, ref_path);
+    // `-t 1` keeps everything on this thread
+    const use_threads = (thread_count_opt orelse cpu_threads) > 1;
+
+    // decode the distorted image on a second thread while this one decodes the reference
+    const Loader = struct {
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        path: []const u8,
+        result: anyerror!io.Image = error.NotLoaded,
+
+        fn run(self: *@This()) void {
+            self.result = io.loadImage(self.allocator, self.io, self.path);
+        }
+    };
+    var dist_loader: Loader = .{ .allocator = allocator, .io = proc_init.io, .path = dist_path };
+    const loader_thread: ?std.Thread = if (use_threads)
+        std.Thread.spawn(.{}, Loader.run, .{&dist_loader}) catch null
+    else
+        null;
+    const ref_result = io.loadImage(allocator, proc_init.io, ref_path);
+    if (loader_thread) |t| t.join() else dist_loader.run();
+
+    var ref_image = ref_result catch |e| {
+        if (dist_loader.result) |*img| img.deinit(allocator) else |_| {}
+        return e;
+    };
     defer ref_image.deinit(allocator);
 
-    var dist_image = try io.loadImage(allocator, proc_init.io, dist_path);
+    var dist_image = try dist_loader.result;
     defer dist_image.deinit(allocator);
 
     // Enforce matching original dimensions
@@ -479,15 +504,12 @@ pub fn main(proc_init: std.process.Init) !void {
         error_map_buffer = try allocator.alloc(u32, pixel_count);
     }
 
-    const score = ssim.computeSsimu2(
-        allocator,
-        ref_rgb,
-        dist_rgb,
-        @intCast(ref_image.width),
-        @intCast(ref_image.height),
-        3,
-        error_map_buffer,
-    ) catch |e| {
+    // the error map needs every scale in one pass, so it stays on one thread
+    const score_result = if (use_threads and error_map_buffer == null)
+        ssim.computeSsimu2Parallel(allocator, ref_rgb, dist_rgb, @intCast(ref_image.width), @intCast(ref_image.height), 3)
+    else
+        ssim.computeSsimu2(allocator, ref_rgb, dist_rgb, @intCast(ref_image.width), @intCast(ref_image.height), 3, error_map_buffer);
+    const score = score_result catch |e| {
         switch (e) {
             ssim.Ssimu2Error.InvalidChannelCount => {
                 return fail("Invalid channel count encountered.", .{}, 3);
@@ -572,7 +594,7 @@ fn usage() void {
         \\options:
         \\  --json                 output result as json
         \\  --err-map <out>        save error map to .png/.tga
-        \\  -t, --threads <n>      number of worker threads for video scoring (default: CPU threads)
+        \\  -t, --threads <n>      worker threads (default: CPU threads; images use up to 2)
         \\  -h, --help             show this help
         \\  -v, --version          show version information
     , .{});

@@ -14,6 +14,7 @@ usage:
 options:
   --json               output result as json
   --err-map <out>      save error map to .png/.tga
+  -t, --threads <n>    worker threads (default: CPU threads; images use up to 2)
   -h, --help           show this help
   -v, --version        show version information
 
