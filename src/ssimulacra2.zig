@@ -19,51 +19,125 @@ const F64x8 = @Vector(VEC_LEN, f64);
 const U32x8 = @Vector(VEC_LEN, u32);
 const F64x4 = @Vector(4, f64);
 
+/// Target size, in floats, of one strip of one plane. Each scale is processed
+/// in strips of this many pixels so the working set stays in cache.
+const strip_budget_floats: usize = 16 * 1024;
+const MIN_STRIP_ROWS = 4;
+/// Rows the XYB window holds beyond one strip: a blur halo above and below,
+/// plus one row to keep the rows produced so far even, plus one spare.
+const WIN_EXTRA_ROWS = 2 * RADIUS + 2;
+/// Rows of linear RGB produced at once beyond one strip (first strip: lower halo).
+const LIN_EXTRA_ROWS = RADIUS + 2;
+
+fn stripRows(stride: u32, h: u32) u32 {
+    const rows = strip_budget_floats / @max(stride, 1);
+    return @intCast(@min(@max(rows, MIN_STRIP_ROWS), h));
+}
+
+/// Upper bound of `stripRows(stride, h) * stride` over every scale of an image `width` wide.
+fn maxStripFloats(width: u32) usize {
+    return @max(strip_budget_floats, @as(usize, MIN_STRIP_ROWS) * width);
+}
+
+/// Per-strip buffers, carved out of `Workspace.strip`.
+const StripBuffers = struct {
+    /// product of two XYB planes, with blur halo
+    prod: []f32,
+    /// s11, s22, s12, mu1, mu2
+    blurred: [5][]f32,
+    /// sliding window of XYB rows, per image
+    win: [2][3][]f32,
+    /// linear RGB rows of scale 0, per image
+    lin: [2][3][]f32,
+
+    fn floats(width: u32) usize {
+        const m = maxStripFloats(width);
+        const w: usize = width;
+        return (m + 2 * RADIUS * w) + 5 * m + 6 * (m + WIN_EXTRA_ROWS * w) + 6 * (m + LIN_EXTRA_ROWS * w);
+    }
+
+    fn carve(buf: []f32, width: u32) StripBuffers {
+        const m = maxStripFloats(width);
+        const w: usize = width;
+        var rest = buf;
+        var out: StripBuffers = undefined;
+        out.prod = take(&rest, m + 2 * RADIUS * w);
+        for (&out.blurred) |*b| b.* = take(&rest, m);
+        for (&out.win) |*img| for (img) |*plane| {
+            plane.* = take(&rest, m + WIN_EXTRA_ROWS * w);
+        };
+        for (&out.lin) |*img| for (img) |*plane| {
+            plane.* = take(&rest, m + LIN_EXTRA_ROWS * w);
+        };
+        return out;
+    }
+
+    fn take(rest: *[]f32, n: usize) []f32 {
+        const out = rest.*[0..n];
+        rest.* = rest.*[n..];
+        return out;
+    }
+};
+
 pub const Workspace = struct {
     allocator: std.mem.Allocator,
     width: u32,
     height: u32,
-    stride: u32,
-    temp: []f32,
+    /// linear RGB of both images from scale 1 down: six half-size planes
+    pyramid: []f32,
+    strip: []f32,
     scratch: []f32,
+    /// two full-size planes, allocated the first time an error map is requested
+    err: []f32,
 
     pub fn init(allocator: std.mem.Allocator, width: u32, height: u32) !Workspace {
         var ws: Workspace = .{
             .allocator = allocator,
             .width = 0,
             .height = 0,
-            .stride = 0,
-            .temp = &[_]f32{},
+            .pyramid = &[_]f32{},
+            .strip = &[_]f32{},
             .scratch = &[_]f32{},
+            .err = &[_]f32{},
         };
         try ws.ensureCapacity(width, height);
         return ws;
     }
 
     pub fn deinit(self: *Workspace) void {
-        if (self.temp.len > 0) self.allocator.free(self.temp);
-        if (self.scratch.len > 0) self.allocator.free(self.scratch);
+        self.free();
         self.* = undefined;
     }
 
+    fn free(self: *Workspace) void {
+        inline for (.{ "pyramid", "strip", "scratch", "err" }) |name| {
+            if (@field(self, name).len > 0) self.allocator.free(@field(self, name));
+            @field(self, name) = &[_]f32{};
+        }
+        self.width = 0;
+        self.height = 0;
+    }
+
+    fn pyramidPlaneLen(width: u32, height: u32) usize {
+        return @as(usize, (width + 1) / 2) * @as(usize, (height + 1) / 2);
+    }
+
     pub fn ensureCapacity(self: *Workspace, width: u32, height: u32) !void {
-        if (self.width == width and self.height == height and self.temp.len > 0) return;
+        if (self.width == width and self.height == height and self.strip.len > 0) return;
+        self.free();
+        errdefer self.free();
 
-        if (self.temp.len > 0) self.allocator.free(self.temp);
-        if (self.scratch.len > 0) self.allocator.free(self.scratch);
-        self.temp = &[_]f32{};
-        self.scratch = &[_]f32{};
-
-        const wh: usize = @as(usize, width) * @as(usize, height);
-        const temp_alloc = try self.allocator.alignedAlloc(f32, .of(f32), wh * 20);
-        errdefer self.allocator.free(temp_alloc);
-        const scratch_alloc = try self.allocator.alignedAlloc(f32, .of(f32), width);
+        self.pyramid = try self.allocator.alignedAlloc(f32, .of(f32), 6 * pyramidPlaneLen(width, height));
+        self.strip = try self.allocator.alignedAlloc(f32, .of(f32), StripBuffers.floats(width));
+        self.scratch = try self.allocator.alignedAlloc(f32, .of(f32), width);
 
         self.width = width;
         self.height = height;
-        self.stride = width;
-        self.temp = temp_alloc;
-        self.scratch = scratch_alloc;
+    }
+
+    fn ensureErrorPlanes(self: *Workspace) !void {
+        if (self.err.len > 0) return;
+        self.err = try self.allocator.alignedAlloc(f32, .of(f32), 2 * @as(usize, self.width) * self.height);
     }
 };
 
@@ -85,27 +159,9 @@ pub fn computeSsimu2WithWorkspace(
     std.debug.assert(distorted.len >= expected_len);
 
     try workspace.ensureCapacity(width, height);
+    if (error_map != null) try workspace.ensureErrorPlanes();
 
-    // linear RGB is written straight into the first six planes of `temp`,
-    // which processWithScratch reads as its two input images
-    var ref_planes: [3][]f32 = undefined;
-    var dist_planes: [3][]f32 = undefined;
-    inline for (0..3) |i| {
-        ref_planes[i] = workspace.temp[i * pixels ..][0..pixels];
-        dist_planes[i] = workspace.temp[(3 + i) * pixels ..][0..pixels];
-    }
-
-    scl.sRGBInterleavedToPlanarLinear(reference, ref_planes, width, height, channels);
-    scl.sRGBInterleavedToPlanarLinear(distorted, dist_planes, width, height, channels);
-
-    return processWithScratch(
-        workspace.stride,
-        width,
-        height,
-        error_map,
-        workspace.temp,
-        workspace.scratch,
-    );
+    return process(workspace, reference, distorted, width, height, channels, error_map);
 }
 
 pub fn computeSsimu2(
@@ -221,7 +277,10 @@ inline fn blurV(src: anytype, dstp: []f32, kernel: [K_SIZE]f32, w: u32) void {
     }
 }
 
-inline fn blur(src: []const f32, dst: []f32, stride: u32, w: u32, h: u32, tmp_row: []f32) void {
+/// Blurs output rows y0..y1 of an image that is `h` rows tall.
+/// `src` starts at image row `src_row0` and must cover rows y0-RADIUS..y1+RADIUS
+/// (clipped to the image). `dst` receives the rows starting at index 0.
+inline fn blurRows(src: []const f32, src_row0: u32, dst: []f32, stride: u32, w: u32, h: u32, y0: u32, y1: u32, tmp_row: []f32) void {
     const kernel = [K_SIZE]f32{
         0.0076144188642501831054687500,
         0.0360749699175357818603515625,
@@ -233,19 +292,19 @@ inline fn blur(src: []const f32, dst: []f32, stride: u32, w: u32, h: u32, tmp_ro
         0.0360749699175357818603515625,
         0.0076144188642501831054687500,
     };
-    var i: i32 = 0;
+    var i: i32 = @bitCast(y0);
     const ih: i32 = @bitCast(h);
-    while (i < ih) : (i += 1) {
+    while (i < @as(i32, @bitCast(y1))) : (i += 1) {
         const ui: u32 = @bitCast(i);
         var srcp_rows: [K_SIZE][]const f32 = undefined;
-        const dstp_row: []f32 = dst[(ui * stride)..];
+        const dstp_row: []f32 = dst[((ui - y0) * stride)..];
         const dist_from_bottom: i32 = ih - 1 - i;
 
         var k: i32 = 0;
         while (k < RADIUS) : (k += 1) {
             const row: i32 = if (i < RADIUS - k) (@min(RADIUS - k - i, ih - 1)) else (i - RADIUS + k);
             const urow: u32 = @bitCast(row);
-            srcp_rows[@intCast(k)] = src[(urow * stride)..];
+            srcp_rows[@intCast(k)] = src[((urow - src_row0) * stride)..];
         }
         k = RADIUS;
         while (k < K_SIZE) : (k += 1) {
@@ -254,7 +313,7 @@ inline fn blur(src: []const f32, dst: []f32, stride: u32, w: u32, h: u32, tmp_ro
             else
                 (i - RADIUS + k);
             const urow: u32 = @bitCast(row);
-            srcp_rows[@intCast(k)] = src[(urow * stride)..];
+            srcp_rows[@intCast(k)] = src[((urow - src_row0) * stride)..];
         }
 
         blurV(srcp_rows, tmp_row, kernel, w);
@@ -499,12 +558,11 @@ inline fn ssimMap(
     w: u32,
     h: u32,
     plane: u32,
-    one_per_pixels: f64,
-    plane_avg_ssim: []f64,
+    sums: *[2]f64,
     error_map: ?[]f32,
     scale: u32,
 ) void {
-    var sum1 = [2]f64{ 0.0, 0.0 };
+    var sum1 = sums.*;
     var y: u32 = 0;
     while (y < h) : (y += 1) {
         const row = y * stride;
@@ -557,8 +615,7 @@ inline fn ssimMap(
             }
         }
     }
-    plane_avg_ssim[plane * 2] = one_per_pixels * sum1[0];
-    plane_avg_ssim[plane * 2 + 1] = @sqrt(@sqrt(one_per_pixels * sum1[1]));
+    sums.* = sum1;
 }
 
 inline fn edgeMap(
@@ -570,12 +627,11 @@ inline fn edgeMap(
     w: u32,
     h: u32,
     plane: u32,
-    one_per_pixels: f64,
-    plane_avg_edge: []f64,
+    sums: *[4]f64,
     error_map: ?[]f32,
     scale: u32,
 ) void {
-    var sum2 = [4]f64{ 0.0, 0.0, 0.0, 0.0 };
+    var sum2 = sums.*;
     var y: u32 = 0;
     while (y < h) : (y += 1) {
         const row = y * stride;
@@ -631,10 +687,7 @@ inline fn edgeMap(
             }
         }
     }
-    plane_avg_edge[plane * 4] = one_per_pixels * sum2[0];
-    plane_avg_edge[plane * 4 + 1] = @sqrt(@sqrt(one_per_pixels * sum2[1]));
-    plane_avg_edge[plane * 4 + 2] = one_per_pixels * sum2[2];
-    plane_avg_edge[plane * 4 + 3] = @sqrt(@sqrt(one_per_pixels * sum2[3]));
+    sums.* = sum2;
 }
 
 inline fn score(plane_avg_ssim: [6][6]f64, plane_avg_edge: [6][12]f64) f64 {
@@ -667,85 +720,73 @@ inline fn score(plane_avg_ssim: [6][6]f64, plane_avg_edge: [6][12]f64) f64 {
     return ssim_accum;
 }
 
-inline fn downscale(src: [3][]f32, dst: [3][]f32, src_stride: u32, in_w: u32, in_h: u32) void {
-    const fscale: f32 = 2.0;
-    const uscale: u32 = 2;
-    const out_w = @divTrunc((in_w + uscale - 1), uscale);
-    const out_h = @divTrunc((in_h + uscale - 1), uscale);
-    const dst_stride = @divTrunc((src_stride + uscale - 1), uscale);
-    const normalize: f32 = 1.0 / (fscale * fscale);
+/// Writes output rows oy0..oy1 of the 2x box downscale of an `in_w` x `in_h` image.
+/// `src` starts at image row `src_row0`. `dst` may be the same planes as `src`
+/// when `src_row0` is 0: every output row lands behind the rows it is read from.
+inline fn downscaleRows(src: [3][]const f32, src_row0: u32, src_stride: u32, in_w: u32, in_h: u32, dst: [3][]f32, dst_stride: u32, oy0: u32, oy1: u32) void {
+    const out_w = (in_w + 1) / 2;
+    const normalize: f32 = 0.25;
 
-    var plane: u32 = 0;
-    while (plane < 3) : (plane += 1) {
+    for (0..3) |plane| {
         const srcp = src[plane];
-        var dstp = dst[plane];
-        var oy: u32 = 0;
-        while (oy < out_h) : (oy += 1) {
+        var oy = oy0;
+        while (oy < oy1) : (oy += 1) {
+            const dstp = dst[plane][@as(usize, oy) * dst_stride ..];
             var ox: u32 = 0;
             while (ox < out_w) : (ox += 1) {
                 var sum: f32 = 0.0;
-                var iy: u32 = 0;
-                while (iy < uscale) : (iy += 1) {
-                    var ix: u32 = 0;
-                    while (ix < uscale) : (ix += 1) {
-                        const x: u32 = @min((ox * uscale + ix), (in_w - 1));
-                        const y: u32 = @min((oy * uscale + iy), (in_h - 1));
+                inline for (0..2) |iy| {
+                    const y: usize = @min(oy * 2 + iy, in_h - 1) - src_row0;
+                    inline for (0..2) |ix| {
+                        const x: usize = @min(ox * 2 + ix, in_w - 1);
                         sum += srcp[y * src_stride + x];
                     }
                 }
                 dstp[ox] = sum * normalize;
             }
-            dstp = dstp[dst_stride..];
         }
     }
 }
 
-/// The first six planes of `temp` must hold the linear RGB of the reference
-/// and distorted images (three planes each, `stride * h` floats per plane).
-fn processWithScratch(
-    stride: u32,
+inline fn rowsFrom(comptime T: type, planes: [3]T, offset: usize) [3]T {
+    return .{ planes[0][offset..], planes[1][offset..], planes[2][offset..] };
+}
+
+/// Scores `distorted` against `reference` (interleaved 8-bit sRGB).
+///
+/// Each scale is walked top to bottom in strips of rows. For every strip the
+/// rows it needs are produced on demand: linear RGB (from the bytes at scale 0,
+/// from the pyramid below that), then XYB into a sliding window, then the
+/// next scale's rows by downscaling. Products, blurs and the maps live in
+/// strip-sized buffers. Nothing full-size is touched at scale 0, which keeps
+/// the work in cache and lets threads scale.
+fn process(
+    ws: *Workspace,
+    reference: []const u8,
+    distorted: []const u8,
     w: u32,
     h: u32,
+    channels: u32,
     error_map: ?[]u32,
-    temp: []f32,
-    scratch: []f32,
 ) f64 {
-    const wh: u32 = stride * h;
-    const error_map_count: u32 = if (error_map != null) 2 else 0; // error_accum and error_scale
-    const required: usize = @as(usize, wh) * @as(usize, 18 + error_map_count);
-    std.debug.assert(temp.len >= required);
-    std.debug.assert(scratch.len >= stride);
-    var temp_use = temp[0..required];
+    const stride = w;
+    const wh: usize = @as(usize, stride) * h;
+    const scratch = ws.scratch;
+    const bufs = StripBuffers.carve(ws.strip, w);
+    const inputs = [2][]const u8{ reference, distorted };
 
-    var temp6x3: [6][3][]f32 = undefined;
-    var x: u32 = 0;
-    for (0..6) |i| {
-        for (0..3) |ii| {
-            temp6x3[i][ii] = temp_use[x..(x + wh)];
-            x += wh;
-        }
+    const pyr_len = Workspace.pyramidPlaneLen(w, h);
+    var pyr: [2][3][]f32 = undefined;
+    for (0..2) |img| {
+        for (0..3) |p| pyr[img][p] = ws.pyramid[(img * 3 + p) * pyr_len ..][0..pyr_len];
     }
 
     var error_accum: []f32 = undefined;
     var error_scale: []f32 = undefined;
     if (error_map != null) {
-        error_accum = temp_use[x..(x + wh)];
-        x += wh;
-        error_scale = temp_use[x..(x + wh)];
-        x += wh;
-        @memset(error_scale, 0.0);
+        error_accum = ws.err[0..wh];
+        error_scale = ws.err[wh..][0..wh];
     }
-
-    const srcp1b = temp6x3[0];
-    const srcp2b = temp6x3[1];
-    const tmpp1 = temp6x3[2];
-    const tmpp2 = temp6x3[3];
-
-    const tmpp3 = temp6x3[4][0];
-    const tmpps11 = temp6x3[4][1];
-    const tmpps22 = temp6x3[4][2];
-    const tmpps12 = temp6x3[5][0];
-    const tmppmu1 = temp6x3[5][1];
 
     var plane_avg_ssim: [6][6]f64 = std.mem.zeroes([6][6]f64);
     var plane_avg_edge: [6][12]f64 = std.mem.zeroes([6][12]f64);
@@ -756,73 +797,146 @@ fn processWithScratch(
     var scale: u32 = 0;
     while (scale < 6) : (scale += 1) {
         if (scale > 0) {
-            downscale(srcp1b, srcp1b, stride2, w2, h2);
-            downscale(srcp2b, srcp2b, stride2, w2, h2);
+            // these rows were produced while the previous scale was processed
             stride2 = @divTrunc((stride2 + 1), 2);
             w2 = @divTrunc((w2 + 1), 2);
             h2 = @divTrunc((h2 + 1), 2);
         }
+        const next_stride = @divTrunc((stride2 + 1), 2);
 
         if (error_map != null) {
             const current_wh = stride2 * h2;
             @memset(error_scale[0..current_wh], 0.0);
         }
 
+        const strip_rows = stripRows(stride2, h2);
+        const strip_len: usize = @as(usize, strip_rows) * stride2;
+        const tmpp3 = bufs.prod[0 .. strip_len + 2 * RADIUS * @as(usize, stride2)];
+        const tmpps11 = bufs.blurred[0][0..strip_len];
+        const tmpps22 = bufs.blurred[1][0..strip_len];
+        const tmpps12 = bufs.blurred[2][0..strip_len];
+        const tmppmu1 = bufs.blurred[3][0..strip_len];
+        const tmppmu2 = bufs.blurred[4][0..strip_len];
+
+        // sums run over the whole plane, in row order, across strips
+        var ssim_sums: [3][2]f64 = std.mem.zeroes([3][2]f64);
+        var edge_sums: [3][4]f64 = std.mem.zeroes([3][4]f64);
+
+        // the XYB window holds image rows win0..win1
+        var win0: u32 = 0;
+        var win1: u32 = 0;
+
+        var y0: u32 = 0;
+        while (y0 < h2) : (y0 += strip_rows) {
+            const y1 = @min(h2, y0 + strip_rows);
+            const rows = y1 - y0;
+            // rows the blur reads for this strip
+            const halo0 = y0 -| RADIUS;
+            const halo1 = @min(h2, y1 + RADIUS);
+            const halo_rows = halo1 - halo0;
+
+            // drop window rows above the halo
+            if (halo0 > win0) {
+                const keep: usize = @as(usize, win1 - halo0) * stride2;
+                const shift: usize = @as(usize, halo0 - win0) * stride2;
+                for (bufs.win) |img| for (img) |plane| {
+                    std.mem.copyForwards(f32, plane[0..keep], plane[shift..][0..keep]);
+                };
+                win0 = halo0;
+            }
+
+            // produce rows up to the lower halo, rounded up to an even row so the
+            // downscale always has both of its source rows
+            const ready = if (halo1 == h2) h2 else @min(h2, (halo1 + 1) & ~@as(u32, 1));
+            if (ready > win1) {
+                const new_rows = ready - win1;
+                const win_off: usize = @as(usize, win1 - win0) * stride2;
+                for (0..2) |img| {
+                    var lin: [3][]const f32 = undefined;
+                    var lin_row0: u32 = 0;
+                    if (scale == 0) {
+                        const byte_off = @as(usize, win1) * w * channels;
+                        scl.sRGBInterleavedToPlanarLinear(inputs[img][byte_off..], bufs.lin[img], w, new_rows, channels);
+                        lin = bufs.lin[img];
+                        lin_row0 = win1;
+                    } else {
+                        lin = pyr[img];
+                    }
+                    const lin_off: usize = @as(usize, win1 - lin_row0) * stride2;
+                    toXYB(rowsFrom([]const f32, lin, lin_off), rowsFrom([]f32, bufs.win[img], win_off), stride2, w2, new_rows);
+                    // at scale 0 this fills the pyramid; below that it shrinks it in place
+                    if (scale < 5)
+                        downscaleRows(lin, lin_row0, stride2, w2, h2, pyr[img], next_stride, win1 / 2, (ready + 1) / 2);
+                }
+                win1 = ready;
+            }
+
+            const halo_off: usize = @as(usize, halo0 - win0) * stride2;
+            const off: usize = @as(usize, y0 - win0) * stride2;
+            const err_off: usize = @as(usize, y0) * stride2;
+
+            for (0..3) |plane| {
+                const ssim_on = activeWeight(@intCast(plane), @intCast(scale), 0);
+                const edge_on = activeWeight(@intCast(plane), @intCast(scale), 1) or
+                    activeWeight(@intCast(plane), @intCast(scale), 2);
+                const im1 = bufs.win[0][plane];
+                const im2 = bufs.win[1][plane];
+
+                if (ssim_on) {
+                    multiply(im1[halo_off..], im1[halo_off..], tmpp3, stride2, w2, halo_rows);
+                    blurRows(tmpp3, halo0, tmpps11, stride2, w2, h2, y0, y1, scratch);
+                    multiply(im2[halo_off..], im2[halo_off..], tmpp3, stride2, w2, halo_rows);
+                    blurRows(tmpp3, halo0, tmpps22, stride2, w2, h2, y0, y1, scratch);
+                    multiply(im1[halo_off..], im2[halo_off..], tmpp3, stride2, w2, halo_rows);
+                    blurRows(tmpp3, halo0, tmpps12, stride2, w2, h2, y0, y1, scratch);
+                }
+
+                if (ssim_on or edge_on) {
+                    blurRows(im1, win0, tmppmu1, stride2, w2, h2, y0, y1, scratch);
+                    blurRows(im2, win0, tmppmu2, stride2, w2, h2, y0, y1, scratch);
+                }
+
+                if (ssim_on)
+                    ssimMap(
+                        tmpps11,
+                        tmpps22,
+                        tmpps12,
+                        tmppmu1,
+                        tmppmu2,
+                        stride2,
+                        w2,
+                        rows,
+                        @intCast(plane),
+                        &ssim_sums[plane],
+                        if (error_map != null) error_scale[err_off..] else null,
+                        scale,
+                    );
+
+                if (edge_on)
+                    edgeMap(
+                        im1[off..],
+                        im2[off..],
+                        tmppmu1,
+                        tmppmu2,
+                        stride2,
+                        w2,
+                        rows,
+                        @intCast(plane),
+                        &edge_sums[plane],
+                        if (error_map != null) error_scale[err_off..] else null,
+                        @intCast(scale),
+                    );
+            }
+        }
+
         const one_per_pixels: f64 = 1.0 / @as(f64, @floatFromInt(w2 * h2));
-        toXYB(srcp1b, tmpp1, stride2, w2, h2);
-        toXYB(srcp2b, tmpp2, stride2, w2, h2);
-
         for (0..3) |plane| {
-            const ssim_on = activeWeight(@intCast(plane), @intCast(scale), 0);
-            const edge_on = activeWeight(@intCast(plane), @intCast(scale), 1) or
-                activeWeight(@intCast(plane), @intCast(scale), 2);
-
-            if (ssim_on) {
-                multiply(tmpp1[plane], tmpp1[plane], tmpp3, stride2, w2, h2);
-                blur(tmpp3, tmpps11, stride2, w2, h2, scratch);
-                multiply(tmpp2[plane], tmpp2[plane], tmpp3, stride2, w2, h2);
-                blur(tmpp3, tmpps22, stride2, w2, h2, scratch);
-                multiply(tmpp1[plane], tmpp2[plane], tmpp3, stride2, w2, h2);
-                blur(tmpp3, tmpps12, stride2, w2, h2, scratch);
+            plane_avg_ssim[scale][plane * 2] = one_per_pixels * ssim_sums[plane][0];
+            plane_avg_ssim[scale][plane * 2 + 1] = @sqrt(@sqrt(one_per_pixels * ssim_sums[plane][1]));
+            inline for (0..2) |n| {
+                plane_avg_edge[scale][plane * 4 + n * 2] = one_per_pixels * edge_sums[plane][n * 2];
+                plane_avg_edge[scale][plane * 4 + n * 2 + 1] = @sqrt(@sqrt(one_per_pixels * edge_sums[plane][n * 2 + 1]));
             }
-
-            if (ssim_on or edge_on) {
-                blur(tmpp1[plane], tmppmu1, stride2, w2, h2, scratch);
-                blur(tmpp2[plane], tmpp3, stride2, w2, h2, scratch);
-            }
-
-            if (ssim_on)
-                ssimMap(
-                    tmpps11,
-                    tmpps22,
-                    tmpps12,
-                    tmppmu1,
-                    tmpp3,
-                    stride2,
-                    w2,
-                    h2,
-                    @intCast(plane),
-                    one_per_pixels,
-                    &plane_avg_ssim[scale],
-                    if (error_map != null) error_scale else null,
-                    scale,
-                );
-
-            if (edge_on)
-                edgeMap(
-                    tmpp1[plane],
-                    tmpp2[plane],
-                    tmppmu1,
-                    tmpp3,
-                    stride2,
-                    w2,
-                    h2,
-                    @intCast(plane),
-                    one_per_pixels,
-                    &plane_avg_edge[scale],
-                    if (error_map != null) error_scale else null,
-                    @intCast(scale),
-                );
         }
 
         if (error_map != null) {

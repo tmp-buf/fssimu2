@@ -364,8 +364,8 @@ pub fn main(proc_init: std.process.Init) !void {
 
         var progress = std.atomic.Value(usize).init(0);
 
-        const spawn_count: usize = if (thread_count > 1) thread_count - 1 else 0;
-        var threads = try allocator.alloc(std.Thread, spawn_count);
+        // every worker gets its own thread; this thread only reads frames and feeds the queue
+        var threads = try allocator.alloc(std.Thread, thread_count);
         defer allocator.free(threads);
 
         var worker_ctxs = try allocator.alloc(WorkerCtx, thread_count);
@@ -387,7 +387,7 @@ pub fn main(proc_init: std.process.Init) !void {
             );
         }
 
-        for (0..spawn_count) |ti| {
+        for (0..thread_count) |ti| {
             threads[ti] = try std.Thread.spawn(.{}, WorkerCtx.worker, .{&worker_ctxs[ti]});
         }
 
@@ -420,7 +420,6 @@ pub fn main(proc_init: std.process.Init) !void {
 
         try queue.push(.{ .is_end = true });
 
-        WorkerCtx.worker(&worker_ctxs[spawn_count]);
         for (threads) |t| t.join();
 
         if (queue.err) |e| return fail("SSIMULACRA2 computation failed: {s}", .{@errorName(e)}, 3);
