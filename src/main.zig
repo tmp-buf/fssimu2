@@ -322,7 +322,7 @@ pub fn main(proc_init: std.process.Init) !void {
             scores_list.items.len = produced;
 
             if (!json_output and produced > 0)
-                print("\r" ++ " " ** 60 ++ "\r", .{});
+                print("\r" ++ @as([60]u8, @splat(' ')) ++ "\r", .{});
 
             if (scores_list.items.len == 0) return fail("No frames found in input videos", .{}, 2);
 
@@ -434,7 +434,7 @@ pub fn main(proc_init: std.process.Init) !void {
         for (threads) |t| t.join();
 
         if (!json_output and produced > 0)
-            print("\r" ++ " " ** 60 ++ "\r", .{});
+            print("\r" ++ @as([60]u8, @splat(' ')) ++ "\r", .{});
 
         if (scores_list.items.len == 0) return fail("No frames found in input videos", .{}, 2);
 
