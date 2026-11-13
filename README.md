@@ -117,6 +117,7 @@ Compilation requires:
 - [libwebp](https://chromium.googlesource.com/webm/libwebp)
 - [libavif](https://github.com/AOMediaCodec/libavif)
 - [libjxl](https://github.com/libjxl/libjxl)
+- [zlib](https://zlib.net)
 
 Build locally:
 
@@ -265,7 +266,6 @@ needed.
 This project is under the Apache 2.0 license. More details in
 [LICENSE](./LICENSE).
 
-This project uses code from [libspng](https://libspng.org),
-[libminiz](https://github.com/richgel999/miniz), and
+This project uses code from [libspng](https://libspng.org) and
 [vapoursynth-zip](https://github.com/dnjulek/vapoursynth-zip). Special thanks to
 the authors. Licenses for third party code are included in the `legal/` folder.

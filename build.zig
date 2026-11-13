@@ -66,13 +66,10 @@ pub fn build(b: *std.Build) void {
             .strip = strip,
         }),
     });
-    const spng_sources = [_][]const u8{
-        "third-party/libspng/spng.c",
-        "third-party/libminiz/miniz.c",
-    };
     spng.root_module.linkSystemLibrary("c", .{});
     spng.root_module.linkSystemLibrary("m", .{});
-    spng.root_module.addCSourceFiles(.{ .files = &spng_sources });
+    spng.root_module.linkSystemLibrary("z", .{});
+    spng.root_module.addCSourceFiles(.{ .files = &.{"third-party/libspng/spng.c"} });
     spng.root_module.addIncludePath(b.path("third-party/"));
 
     const c_headers = b.addTranslateC(.{
