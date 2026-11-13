@@ -469,29 +469,73 @@ fn yuv420ToRGB8Into(dst: []u8, width: usize, height: usize, y: []const u8, u: []
     const y_range: f32 = if (full_range) 255.0 else 219.0;
     const c_range: f32 = if (full_range) 255.0 else 224.0;
 
+    // BT.709 YUV to RGB conversion. Every per-sample term depends on one byte,
+    // so the divisions are done once per byte value instead of once per pixel.
+    var y_lut: [256]f32 = undefined;
+    var r_v: [256]f32 = undefined;
+    var g_u: [256]f32 = undefined;
+    var g_v: [256]f32 = undefined;
+    var b_u: [256]f32 = undefined;
+    for (0..256) |n| {
+        const p: f32 = @floatFromInt(n);
+        const c_f = (p - 128.0) / c_range;
+        y_lut[n] = (p - y_off) / y_range;
+        r_v[n] = 1.5748 * c_f;
+        g_u[n] = 0.1873 * c_f;
+        g_v[n] = 0.4681 * c_f;
+        b_u[n] = 1.8556 * c_f;
+    }
+
+    const N = 8;
+    const V = @Vector(N, f32);
+
     for (0..height) |j| {
-        for (0..width) |i| {
-            const y_idx = j * width + i;
-            const uv_idx = (j / 2) * chroma_width + (i / 2);
+        const y_row = y[j * width ..][0..width];
+        const u_row = u[(j / 2) * chroma_width ..][0..chroma_width];
+        const v_row = v[(j / 2) * chroma_width ..][0..chroma_width];
+        const dst_row = dst[j * width * 3 ..][0 .. width * 3];
 
-            const py: f32 = @floatFromInt(y[y_idx]);
-            const pu: f32 = @floatFromInt(u[uv_idx]);
-            const pv: f32 = @floatFromInt(v[uv_idx]);
-
-            // BT.709 YUV to RGB conversion
-            const y_f = (py - y_off) / y_range;
-            const u_f = (pu - 128.0) / c_range;
-            const v_f = (pv - 128.0) / c_range;
-
-            const r = y_f + 1.5748 * v_f;
-            const g = y_f - 0.1873 * u_f - 0.4681 * v_f;
-            const b = y_f + 1.8556 * u_f;
-
-            dst[y_idx * 3 + 0] = @intFromFloat(@round(std.math.clamp(r * 255.0, 0, 255)));
-            dst[y_idx * 3 + 1] = @intFromFloat(@round(std.math.clamp(g * 255.0, 0, 255)));
-            dst[y_idx * 3 + 2] = @intFromFloat(@round(std.math.clamp(b * 255.0, 0, 255)));
+        var i: usize = 0;
+        while (i + N <= width) : (i += N) {
+            var yf: [N]f32 = undefined;
+            var rv: [N]f32 = undefined;
+            var gu: [N]f32 = undefined;
+            var gv: [N]f32 = undefined;
+            var bu: [N]f32 = undefined;
+            inline for (0..N) |k| {
+                const pu = u_row[(i + k) / 2];
+                const pv = v_row[(i + k) / 2];
+                yf[k] = y_lut[y_row[i + k]];
+                rv[k] = r_v[pv];
+                gu[k] = g_u[pu];
+                gv[k] = g_v[pv];
+                bu[k] = b_u[pu];
+            }
+            const y_f: V = yf;
+            const r: [N]u8 = unitToByte(N, y_f + @as(V, rv));
+            const g: [N]u8 = unitToByte(N, y_f - @as(V, gu) - @as(V, gv));
+            const b: [N]u8 = unitToByte(N, y_f + @as(V, bu));
+            inline for (0..N) |k| {
+                dst_row[(i + k) * 3 + 0] = r[k];
+                dst_row[(i + k) * 3 + 1] = g[k];
+                dst_row[(i + k) * 3 + 2] = b[k];
+            }
+        }
+        while (i < width) : (i += 1) {
+            const y_f = y_lut[y_row[i]];
+            const pu = u_row[i / 2];
+            const pv = v_row[i / 2];
+            dst_row[i * 3 + 0] = unitToByte(1, @splat(y_f + r_v[pv]))[0];
+            dst_row[i * 3 + 1] = unitToByte(1, @splat(y_f - g_u[pu] - g_v[pv]))[0];
+            dst_row[i * 3 + 2] = unitToByte(1, @splat(y_f + b_u[pu]))[0];
         }
     }
+}
+
+inline fn unitToByte(comptime n: comptime_int, v: @Vector(n, f32)) @Vector(n, u8) {
+    const F = @Vector(n, f32);
+    const scaled = v * @as(F, @splat(255.0));
+    return @intFromFloat(@round(@min(@max(scaled, @as(F, @splat(0.0))), @as(F, @splat(255.0)))));
 }
 
 fn savePNG(sys_io: std.Io, path: []const u8, rgba_data: []const u8, width: u32, height: u32) !void {
