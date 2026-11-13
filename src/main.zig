@@ -88,6 +88,9 @@ pub fn main(proc_init: std.process.Init) !void {
         var dist_dec = try imgio.Y4mDecoder.init(allocator, proc_init.io, dist_file);
         defer dist_dec.deinit();
 
+        const ref_full_range = try io.y4mIsFullRange(proc_init.io, ref_file);
+        const dist_full_range = try io.y4mIsFullRange(proc_init.io, dist_file);
+
         if (ref_dec.header.width != dist_dec.header.width or ref_dec.header.height != dist_dec.header.height)
             return fail("Input videos must have identical dimensions (got {d}x{d} vs {d}x{d})", .{ ref_dec.header.width, ref_dec.header.height, dist_dec.header.width, dist_dec.header.height }, 2);
 
@@ -117,6 +120,10 @@ pub fn main(proc_init: std.process.Init) !void {
             end_pushed: bool = false,
             seen_end: bool = false,
 
+            // written by workers and grown by the producer, so only touched under `mutex`
+            scores: std.ArrayList(f64) = .empty,
+            err: ?anyerror = null,
+
             pub fn init(allocator_: std.mem.Allocator, sys_io: std.Io, capacity: usize) !Self {
                 const q: Self = .{
                     .allocator = allocator_,
@@ -133,12 +140,16 @@ pub fn main(proc_init: std.process.Init) !void {
                     if (slot.dist_frame) |*frame| frame.deinit(self.allocator);
                 }
                 self.allocator.free(self.buf);
+                self.scores.deinit(self.allocator);
                 self.* = undefined;
             }
 
-            pub fn push(self: *Self, slot_in: QueueSlot) void {
+            pub fn push(self: *Self, slot_in: QueueSlot) !void {
                 self.mutex.lockUncancelable(self.io);
                 defer self.mutex.unlock(self.io);
+
+                if (!slot_in.is_end and slot_in.index >= self.scores.items.len)
+                    try self.scores.resize(self.allocator, slot_in.index + 1);
 
                 while (self.count == self.buf.len) {
                     self.not_full.waitUncancelable(self.io, &self.mutex);
@@ -175,38 +186,53 @@ pub fn main(proc_init: std.process.Init) !void {
                 self.not_full.signal(self.io);
                 return slot;
             }
+
+            pub fn storeScore(self: *Self, index: usize, score: f64) void {
+                self.mutex.lockUncancelable(self.io);
+                defer self.mutex.unlock(self.io);
+                self.scores.items[index] = score;
+            }
+
+            pub fn setError(self: *Self, e: anyerror) void {
+                self.mutex.lockUncancelable(self.io);
+                defer self.mutex.unlock(self.io);
+                if (self.err == null) self.err = e;
+            }
         };
 
         const WorkerCtx = struct {
             allocator: std.mem.Allocator,
             queue: *VideoQueue,
-            scores: []f64,
             width: u32,
             height: u32,
             progress: *std.atomic.Value(usize),
             ref_rgb: []u8,
             dist_rgb: []u8,
             workspace: ssim.Workspace,
+            ref_full_range: bool,
+            dist_full_range: bool,
 
             pub fn init(
                 alloc: std.mem.Allocator,
                 queue: *VideoQueue,
-                scores: []f64,
                 width: u32,
                 height: u32,
                 progress: *std.atomic.Value(usize),
+                ref_full: bool,
+                dist_full: bool,
             ) !@This() {
                 const pixels = @as(usize, width) * @as(usize, height);
                 return .{
                     .allocator = alloc,
                     .queue = queue,
-                    .scores = scores,
                     .width = width,
                     .height = height,
                     .progress = progress,
                     .ref_rgb = try alloc.alloc(u8, pixels * 3),
                     .dist_rgb = try alloc.alloc(u8, pixels * 3),
                     .workspace = try ssim.Workspace.init(alloc, width, height),
+                    .ref_full_range = ref_full,
+                    .dist_full_range = dist_full,
                 };
             }
 
@@ -216,9 +242,7 @@ pub fn main(proc_init: std.process.Init) !void {
                 ctx.workspace.deinit();
             }
 
-            fn processSlot(ctx: *@This(), slot: QueueSlot) !void {
-                if (slot.is_end) return;
-
+            fn processSlot(ctx: *@This(), slot: QueueSlot) !f64 {
                 var ref_frame = slot.ref_frame.?;
                 defer ref_frame.deinit(ctx.allocator);
                 var dist_frame = slot.dist_frame.?;
@@ -228,12 +252,14 @@ pub fn main(proc_init: std.process.Init) !void {
                     ctx.allocator,
                     ctx.ref_rgb,
                     ref_frame,
+                    ctx.ref_full_range,
                 );
 
                 try io.yuv420FrameToRGB8Into(
                     ctx.allocator,
                     ctx.dist_rgb,
                     dist_frame,
+                    ctx.dist_full_range,
                 );
 
                 const score = try ssim.computeSsimu2WithWorkspace(
@@ -246,17 +272,19 @@ pub fn main(proc_init: std.process.Init) !void {
                     null,
                 );
 
-                ctx.scores[slot.index] = score;
                 _ = ctx.progress.fetchAdd(1, .monotonic);
+                return score;
             }
 
-            pub fn worker(ctx: *@This()) !void {
-                while (true) {
-                    const slot_opt = ctx.queue.pop();
-                    if (slot_opt == null) break;
-
-                    const slot = slot_opt.?;
-                    try ctx.processSlot(slot);
+            pub fn worker(ctx: *@This()) void {
+                while (ctx.queue.pop()) |slot| {
+                    if (slot.is_end) continue;
+                    // keep draining after an error so the producer never blocks on a full queue
+                    const score = ctx.processSlot(slot) catch |e| {
+                        ctx.queue.setError(e);
+                        continue;
+                    };
+                    ctx.queue.storeScore(slot.index, score);
                 }
             }
         };
@@ -267,19 +295,15 @@ pub fn main(proc_init: std.process.Init) !void {
             var scores_list: std.ArrayList(f64) = .empty;
             defer scores_list.deinit(allocator);
 
-            // Pre-allocate for common video lengths, will resize if needed
-            try scores_list.ensureTotalCapacityPrecise(allocator, 1024);
-            try scores_list.resize(allocator, 1024);
-            @memset(scores_list.items, 0.0);
-
             var progress = std.atomic.Value(usize).init(0);
             var worker_ctx = try WorkerCtx.init(
                 allocator,
                 undefined,
-                scores_list.items,
                 @intCast(w),
                 @intCast(h),
                 &progress,
+                ref_full_range,
+                dist_full_range,
             );
             defer worker_ctx.deinit();
 
@@ -295,21 +319,11 @@ pub fn main(proc_init: std.process.Init) !void {
                 const ref_frame = ref_opt.?;
                 const dist_frame = dist_opt.?;
 
-                if (produced >= scores_list.items.len) {
-                    const old_len = scores_list.items.len;
-                    const new_len = old_len * 2;
-                    try scores_list.ensureTotalCapacityPrecise(allocator, new_len);
-                    try scores_list.resize(allocator, new_len);
-                    @memset(scores_list.items[old_len..new_len], 0.0);
-                    worker_ctx.scores = scores_list.items;
-                }
-
-                try worker_ctx.processSlot(.{
+                try scores_list.append(allocator, try worker_ctx.processSlot(.{
                     .ref_frame = ref_frame,
                     .dist_frame = dist_frame,
                     .index = produced,
-                    .is_end = false,
-                });
+                }));
 
                 produced += 1;
 
@@ -318,8 +332,6 @@ pub fn main(proc_init: std.process.Init) !void {
                     print("\rFrames processed: {d} (queued/produced: {d})...", .{ done, produced });
                 }
             }
-
-            scores_list.items.len = produced;
 
             if (!json_output and produced > 0)
                 print("\r" ++ @as([60]u8, @splat(' ')) ++ "\r", .{});
@@ -350,14 +362,6 @@ pub fn main(proc_init: std.process.Init) !void {
         var queue = try VideoQueue.init(allocator, proc_init.io, queue_capacity);
         defer queue.deinit();
 
-        var scores_list: std.ArrayList(f64) = .empty;
-        defer scores_list.deinit(allocator);
-
-        // Pre-allocate for common video lengths, will resize if needed
-        try scores_list.ensureTotalCapacityPrecise(allocator, 1024);
-        try scores_list.resize(allocator, 1024);
-        @memset(scores_list.items, 0.0);
-
         var progress = std.atomic.Value(usize).init(0);
 
         const spawn_count: usize = if (thread_count > 1) thread_count - 1 else 0;
@@ -375,10 +379,11 @@ pub fn main(proc_init: std.process.Init) !void {
             worker_ctxs[worker_ctxs_len] = try WorkerCtx.init(
                 allocator,
                 &queue,
-                scores_list.items,
                 @intCast(w),
                 @intCast(h),
                 &progress,
+                ref_full_range,
+                dist_full_range,
             );
         }
 
@@ -398,16 +403,7 @@ pub fn main(proc_init: std.process.Init) !void {
             const ref_frame = ref_opt.?;
             const dist_frame = dist_opt.?;
 
-            if (produced >= scores_list.items.len) {
-                const old_len = scores_list.items.len;
-                const new_len = old_len * 2;
-                try scores_list.ensureTotalCapacityPrecise(allocator, new_len);
-                try scores_list.resize(allocator, new_len);
-                @memset(scores_list.items[old_len..new_len], 0.0);
-                for (worker_ctxs) |*w_ctx| w_ctx.scores = scores_list.items;
-            }
-
-            queue.push(.{
+            try queue.push(.{
                 .ref_frame = ref_frame,
                 .dist_frame = dist_frame,
                 .index = produced,
@@ -422,16 +418,13 @@ pub fn main(proc_init: std.process.Init) !void {
             }
         }
 
-        scores_list.items.len = produced;
+        try queue.push(.{ .is_end = true });
 
-        queue.push(.{ .is_end = true });
-
-        WorkerCtx.worker(&worker_ctxs[spawn_count]) catch |e| {
-            for (threads) |t| t.join();
-            return fail("SSIMULACRA2 computation failed: {s}", .{@errorName(e)}, 3);
-        };
-
+        WorkerCtx.worker(&worker_ctxs[spawn_count]);
         for (threads) |t| t.join();
+
+        if (queue.err) |e| return fail("SSIMULACRA2 computation failed: {s}", .{@errorName(e)}, 3);
+        const scores_list = queue.scores;
 
         if (!json_output and produced > 0)
             print("\r" ++ @as([60]u8, @splat(' ')) ++ "\r", .{});

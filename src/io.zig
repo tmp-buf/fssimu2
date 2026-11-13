@@ -37,8 +37,12 @@ pub fn loadJPEG(allocator: std.mem.Allocator, sys_io: std.Io, path: []const u8) 
     if (c.jpeg_read_header(&cinfo, c.TRUE) != c.JPEG_HEADER_OK)
         return error.InvalidJPEGHeader;
 
+    // libjpeg cannot convert CMYK/YCCK to RGB, so decode CMYK and convert per row below
+    const is_cmyk = cinfo.jpeg_color_space == c.JCS_CMYK or cinfo.jpeg_color_space == c.JCS_YCCK;
     if (cinfo.num_components == 1)
         cinfo.out_color_space = c.JCS_GRAYSCALE
+    else if (is_cmyk)
+        cinfo.out_color_space = c.JCS_CMYK
     else
         cinfo.out_color_space = c.JCS_RGB;
 
@@ -48,20 +52,36 @@ pub fn loadJPEG(allocator: std.mem.Allocator, sys_io: std.Io, path: []const u8) 
 
     const width: usize = @intCast(cinfo.output_width);
     const height: usize = @intCast(cinfo.output_height);
-    const channels: usize = @intCast(cinfo.output_components);
+    const in_channels: usize = @intCast(cinfo.output_components);
+    const channels: usize = if (is_cmyk) 3 else in_channels;
 
     const row_stride: usize = width * channels;
     const out_buf: []u8 = try allocator.alloc(u8, height * row_stride);
     errdefer allocator.free(out_buf);
 
-    const row_buf = try allocator.alloc(u8, row_stride);
+    const row_buf = try allocator.alloc(u8, width * in_channels);
     defer allocator.free(row_buf);
+
+    // Adobe CMYK JPEGs store inverted values
+    const inverted = cinfo.saw_Adobe_marker != 0;
 
     for (0..height) |y| {
         var row_pointers: [1][*c]u8 = .{row_buf.ptr};
         if (c.jpeg_read_scanlines(&cinfo, &row_pointers, 1) != 1)
             return error.JPEGReadScanlinesFailed;
-        @memcpy(out_buf[y * row_stride .. (y + 1) * row_stride], row_buf);
+        const dst = out_buf[y * row_stride .. (y + 1) * row_stride];
+        if (!is_cmyk) {
+            @memcpy(dst, row_buf);
+            continue;
+        }
+        for (0..width) |x| {
+            const px = row_buf[x * 4 ..][0..4];
+            const k: u32 = if (inverted) px[3] else 255 - @as(u32, px[3]);
+            for (0..3) |i| {
+                const ink: u32 = if (inverted) px[i] else 255 - @as(u32, px[i]);
+                dst[x * 3 + i] = @intCast((ink * k + 127) / 255);
+            }
+        }
     }
 
     if (c.jpeg_finish_decompress(&cinfo) != c.TRUE)
@@ -73,6 +93,18 @@ pub fn loadJPEG(allocator: std.mem.Allocator, sys_io: std.Io, path: []const u8) 
         .channels = @intCast(channels),
         .data = out_buf,
     };
+}
+
+fn round16To8(allocator: std.mem.Allocator, src: []const u16) ![]u8 {
+    const out = try allocator.alloc(u8, src.len);
+    for (src, out) |v, *o| o.* = @intCast((@as(u32, v) * 255 + 32767) / 65535);
+    return out;
+}
+
+test round16To8 {
+    const out = try round16To8(std.testing.allocator, &.{ 0, 128, 129, 56438, 65535 });
+    defer std.testing.allocator.free(out);
+    try std.testing.expectEqualSlices(u8, &.{ 0, 0, 1, 220, 255 }, out);
 }
 
 pub fn loadPNG(allocator: std.mem.Allocator, sys_io: std.Io, path: []const u8) !Image {
@@ -93,6 +125,22 @@ pub fn loadPNG(allocator: std.mem.Allocator, sys_io: std.Io, path: []const u8) !
     var ihdr: c.struct_spng_ihdr = undefined;
     if (c.spng_get_ihdr(ctx, &ihdr) != 0)
         return error.GetHeaderFailed;
+
+    // libspng reduces 16-bit to 8-bit by truncation; decode at 16 bits and round instead.
+    if (ihdr.bit_depth == 16) {
+        var size16: usize = 0;
+        if (c.spng_decoded_image_size(ctx, c.SPNG_FMT_RGBA16, &size16) != 0) return error.ImageSizeFailed;
+        const buf16 = try allocator.alloc(u16, size16 / 2);
+        defer allocator.free(buf16);
+        if (c.spng_decode_image(ctx, buf16.ptr, size16, c.SPNG_FMT_RGBA16, 0) != 0) return error.DecodeFailed;
+
+        return .{
+            .width = ihdr.width,
+            .height = ihdr.height,
+            .channels = 4,
+            .data = try round16To8(allocator, buf16),
+        };
+    }
 
     // prefer RGB8 (ignore alpha), but if alpha, decode RGBA8 & strip later.
     const fmt: c_int = switch (ihdr.color_type) {
@@ -229,8 +277,9 @@ pub fn loadJXL(allocator: std.mem.Allocator, sys_io: std.Io, path: []const u8) !
 
     var info: c.JxlBasicInfo = undefined;
     var format: c.JxlPixelFormat = undefined;
-    var out_buf: ?[]u8 = null;
-    errdefer if (out_buf) |o| allocator.free(o);
+    // decode at 16 bits and round to 8 ourselves; libjxl's own 8-bit output differs from plain rounding
+    var buf16: ?[]u16 = null;
+    defer if (buf16) |b| allocator.free(b);
 
     // decode the first frame
     while (true) {
@@ -239,7 +288,7 @@ pub fn loadJXL(allocator: std.mem.Allocator, sys_io: std.Io, path: []const u8) !
                 if (c.JxlDecoderGetBasicInfo(dec, &info) != c.JXL_DEC_SUCCESS) return error.JxlBasicInfoFailed;
                 format = .{
                     .num_channels = info.num_color_channels + @as(u32, if (info.alpha_bits > 0) 1 else 0),
-                    .data_type = c.JXL_TYPE_UINT8,
+                    .data_type = c.JXL_TYPE_UINT16,
                     .endianness = c.JXL_NATIVE_ENDIAN,
                     .@"align" = 0,
                 };
@@ -253,9 +302,9 @@ pub fn loadJXL(allocator: std.mem.Allocator, sys_io: std.Io, path: []const u8) !
             c.JXL_DEC_NEED_IMAGE_OUT_BUFFER => {
                 var out_size: usize = 0;
                 if (c.JxlDecoderImageOutBufferSize(dec, &format, &out_size) != c.JXL_DEC_SUCCESS) return error.JxlOutBufferSizeFailed;
-                const o = try allocator.alloc(u8, out_size);
-                out_buf = o;
-                if (c.JxlDecoderSetImageOutBuffer(dec, &format, o.ptr, o.len) != c.JXL_DEC_SUCCESS) return error.JxlSetOutBufferFailed;
+                const b = try allocator.alloc(u16, out_size / 2);
+                buf16 = b;
+                if (c.JxlDecoderSetImageOutBuffer(dec, &format, b.ptr, out_size) != c.JXL_DEC_SUCCESS) return error.JxlSetOutBufferFailed;
             },
             c.JXL_DEC_FULL_IMAGE, c.JXL_DEC_SUCCESS => break,
             c.JXL_DEC_NEED_MORE_INPUT => return error.UnexpectedEof,
@@ -267,7 +316,7 @@ pub fn loadJXL(allocator: std.mem.Allocator, sys_io: std.Io, path: []const u8) !
         .width = info.xsize,
         .height = info.ysize,
         .channels = @intCast(format.num_channels),
-        .data = out_buf orelse return error.JxlNoImageDecoded,
+        .data = try round16To8(allocator, buf16 orelse return error.JxlNoImageDecoded),
     };
 }
 
@@ -336,6 +385,18 @@ pub fn loadImage(allocator: std.mem.Allocator, sys_io: std.Io, path: []const u8)
     }
 }
 
+/// Y4M has no standard range field; ffmpeg writes XCOLORRANGE=FULL for full-range video.
+pub fn y4mIsFullRange(sys_io: std.Io, file: std.Io.File) !bool {
+    var buf: [4096]u8 = undefined;
+    const n = try file.readPositionalAll(sys_io, &buf, 0);
+    const line = buf[0 .. std.mem.indexOfScalar(u8, buf[0..n], '\n') orelse n];
+    var it = std.mem.tokenizeScalar(u8, line, ' ');
+    while (it.next()) |tok| {
+        if (std.ascii.eqlIgnoreCase(tok, "XCOLORRANGE=FULL")) return true;
+    }
+    return false;
+}
+
 pub fn hasExtension(path: []const u8, ext: []const u8) bool {
     if (path.len < ext.len) return false;
     const tail = path[path.len - ext.len ..];
@@ -384,7 +445,7 @@ pub fn toRGB8(allocator: std.mem.Allocator, img: Image) ![]u8 {
     return rgb;
 }
 
-pub fn yuv420FrameToRGB8Into(allocator: std.mem.Allocator, dst: []u8, frame: imgio.YuvFrame) !void {
+pub fn yuv420FrameToRGB8Into(allocator: std.mem.Allocator, dst: []u8, frame: imgio.YuvFrame, full_range: bool) !void {
     var eight_storage: ?imgio.YuvFrame = null;
     defer if (eight_storage) |*eight| eight.deinit(allocator);
 
@@ -393,16 +454,20 @@ pub fn yuv420FrameToRGB8Into(allocator: std.mem.Allocator, dst: []u8, frame: img
         break :blk eight_storage.?;
     };
 
-    try yuv420ToRGB8Into(dst, frame8.width, frame8.height, frame8.y, frame8.u, frame8.v);
+    try yuv420ToRGB8Into(dst, frame8.width, frame8.height, frame8.y, frame8.u, frame8.v, full_range);
 }
 
-fn yuv420ToRGB8Into(dst: []u8, width: usize, height: usize, y: []const u8, u: []const u8, v: []const u8) !void {
+fn yuv420ToRGB8Into(dst: []u8, width: usize, height: usize, y: []const u8, u: []const u8, v: []const u8, full_range: bool) !void {
     const pixels = width * height;
     if (dst.len < pixels * 3) return error.BufferTooSmall;
     if (y.len < pixels) return error.BadPlaneSize;
     const chroma_width = (width + 1) / 2;
     const chroma_height = (height + 1) / 2;
     if (u.len < chroma_width * chroma_height or v.len < chroma_width * chroma_height) return error.BadPlaneSize;
+
+    const y_off: f32 = if (full_range) 0.0 else 16.0;
+    const y_range: f32 = if (full_range) 255.0 else 219.0;
+    const c_range: f32 = if (full_range) 255.0 else 224.0;
 
     for (0..height) |j| {
         for (0..width) |i| {
@@ -413,23 +478,23 @@ fn yuv420ToRGB8Into(dst: []u8, width: usize, height: usize, y: []const u8, u: []
             const pu: f32 = @floatFromInt(u[uv_idx]);
             const pv: f32 = @floatFromInt(v[uv_idx]);
 
-            // BT.709 YUV to RGB conversion (limited range)
-            const y_f = (py - 16.0) / 219.0;
-            const u_f = (pu - 128.0) / 224.0;
-            const v_f = (pv - 128.0) / 224.0;
+            // BT.709 YUV to RGB conversion
+            const y_f = (py - y_off) / y_range;
+            const u_f = (pu - 128.0) / c_range;
+            const v_f = (pv - 128.0) / c_range;
 
             const r = y_f + 1.5748 * v_f;
             const g = y_f - 0.1873 * u_f - 0.4681 * v_f;
             const b = y_f + 1.8556 * u_f;
 
-            dst[y_idx * 3 + 0] = @trunc(std.math.clamp(r * 255.0, 0, 255));
-            dst[y_idx * 3 + 1] = @trunc(std.math.clamp(g * 255.0, 0, 255));
-            dst[y_idx * 3 + 2] = @trunc(std.math.clamp(b * 255.0, 0, 255));
+            dst[y_idx * 3 + 0] = @intFromFloat(@round(std.math.clamp(r * 255.0, 0, 255)));
+            dst[y_idx * 3 + 1] = @intFromFloat(@round(std.math.clamp(g * 255.0, 0, 255)));
+            dst[y_idx * 3 + 2] = @intFromFloat(@round(std.math.clamp(b * 255.0, 0, 255)));
         }
     }
 }
 
-fn savePNG(sys_io: std.Io, path: []const u8, rgba_data: []const u8, width: u16, height: u16) !void {
+fn savePNG(sys_io: std.Io, path: []const u8, rgba_data: []const u8, width: u32, height: u32) !void {
     const ctx = c.spng_ctx_new(c.SPNG_CTX_ENCODER);
     if (ctx == null) return error.FailedCreateContext;
     defer c.spng_ctx_free(ctx);
@@ -454,6 +519,7 @@ fn savePNG(sys_io: std.Io, path: []const u8, rgba_data: []const u8, width: u16, 
     var png_size: usize = 0;
     const png_buf = c.spng_get_png_buffer(ctx, &png_size, null);
     if (png_buf == null) return error.FailedGetBuffer;
+    defer c.free(png_buf);
 
     const file = try std.Io.Dir.cwd().createFile(sys_io, path, .{});
     defer file.close(sys_io);
@@ -491,9 +557,11 @@ fn saveTarga(allocator: std.mem.Allocator, sys_io: std.Io, path: []const u8, bgr
     try file.writeStreamingAll(sys_io, tga_data);
 }
 
-pub fn saveErrorMap(allocator: std.mem.Allocator, sys_io: std.Io, path: []const u8, error_map: []const u32, width: u16, height: u16) !void {
+pub fn saveErrorMap(allocator: std.mem.Allocator, sys_io: std.Io, path: []const u8, error_map: []const u32, width: u32, height: u32) !void {
     const pixels = @as(usize, width) * @as(usize, height);
     if (hasExtension(path, ".tga")) {
+        // TGA stores dimensions as u16
+        if (width > std.math.maxInt(u16) or height > std.math.maxInt(u16)) return error.ImageTooLargeForTga;
         // Convert to BGRA for TGA
         const bgra_data = try allocator.alloc(u8, pixels * 4);
         defer allocator.free(bgra_data);
@@ -504,7 +572,7 @@ pub fn saveErrorMap(allocator: std.mem.Allocator, sys_io: std.Io, path: []const 
             bgra_data[i * 4 + 2] = @intCast((color >> 0) & 0xFF); // R
             bgra_data[i * 4 + 3] = @intCast((color >> 24) & 0xFF); // A
         }
-        try saveTarga(allocator, sys_io, path, bgra_data, width, height);
+        try saveTarga(allocator, sys_io, path, bgra_data, @intCast(width), @intCast(height));
     } else {
         // Convert to RGBA for PNG
         const rgba_data = try allocator.alloc(u8, pixels * 4);

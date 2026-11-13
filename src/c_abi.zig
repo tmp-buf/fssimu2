@@ -15,7 +15,7 @@ export fn ssimulacra2_score(
 ) callconv(.c) c_int {
     const gpa = std.heap.c_allocator;
 
-    const pixels: usize = @intCast(width * height);
+    const pixels = @as(usize, width) * @as(usize, height);
     const expected_len = pixels * @as(usize, channels);
 
     const ref_slice = reference[0..expected_len];
@@ -51,7 +51,7 @@ export fn ssimulacra2_score_with_map(
 ) callconv(.c) c_int {
     const gpa = std.heap.c_allocator;
 
-    const pixels: usize = @intCast(width * height);
+    const pixels = @as(usize, width) * @as(usize, height);
     const expected_len = pixels * @as(usize, channels);
 
     const ref_slice = reference[0..expected_len];
