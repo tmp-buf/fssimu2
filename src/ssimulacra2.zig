@@ -15,7 +15,6 @@ const RADIUS = 4;
 const VEC_LEN = 8;
 const F32x8 = @Vector(VEC_LEN, f32);
 const F32x4 = @Vector(4, f32);
-const F64x8 = @Vector(VEC_LEN, f64);
 const U32x8 = @Vector(VEC_LEN, u32);
 const F64x4 = @Vector(4, f64);
 
@@ -477,25 +476,25 @@ const OPSIN_ABSORBANCE_MATRIX = [_]f32{
 const OPSIN_ABSORBANCE_BIAS: f32 = K_D0;
 const ABSORBANCE_BIAS: f32 = -K_D1;
 
-/// Same operations as std.math.cbrt for f32, so results are bit-identical.
+/// Cube root in f32, within 1 ulp of std.math.cbrt: the same bit-trick seed,
+/// then one Halley and one Newton step.
 /// Only valid for positive normal inputs: xybVec always passes at least OPSIN_ABSORBANCE_BIAS.
 inline fn cbrtVec(x: F32x8) F32x8 {
     const bits: U32x8 = @bitCast(x);
-    const seed: F32x8 = @bitCast(bits / @as(U32x8, @splat(3)) + @as(U32x8, @splat(709958130)));
-    const xd: F64x8 = x;
-    var t: F64x8 = seed;
-    inline for (0..2) |_| {
-        const r = t * t * t;
-        t = t * (xd + xd + r) / (xd + r + r);
-    }
-    return @floatCast(t);
+    var t: F32x8 = @bitCast(bits / @as(U32x8, @splat(3)) + @as(U32x8, @splat(709958130)));
+    const r = t * t * t;
+    t = t * (x + x + r) / (x + r + r);
+    const t2 = t * t;
+    return t - (t2 * t - x) / (splat(3.0) * t2);
 }
 
 test cbrtVec {
     var x: f32 = OPSIN_ABSORBANCE_BIAS;
     while (x < 1.01) : (x += 0.000137) {
         const got: [VEC_LEN]f32 = cbrtVec(@splat(x));
-        try std.testing.expectEqual(math.cbrt(x), got[0]);
+        const want_bits: i64 = @as(u32, @bitCast(math.cbrt(x)));
+        const got_bits: i64 = @as(u32, @bitCast(got[0]));
+        try std.testing.expect(@abs(want_bits - got_bits) <= 1);
     }
 }
 
