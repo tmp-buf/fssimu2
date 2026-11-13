@@ -106,6 +106,7 @@ pub fn build(b: *std.Build) void {
     bin.root_module.linkSystemLibrary("jpeg", .{});
     bin.root_module.linkSystemLibrary("webp", .{});
     bin.root_module.linkSystemLibrary("avif", .{});
+    bin.root_module.linkSystemLibrary("jxl", .{});
 
     b.installArtifact(bin);
 

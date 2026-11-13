@@ -584,7 +584,7 @@ fn usage() void {
         \\  -h, --help             show this help
         \\  -v, --version          show version information
     , .{});
-    print("\n\n\x1b[37msRGB PNG, PNM/PAM, QOI, JPEG, WebP, AVIF, or Y4M input expected\x1b[0m\n", .{});
+    print("\n\n\x1b[37msRGB PNG, PNM/PAM, QOI, JPEG, WebP, AVIF, JXL, or Y4M input expected\x1b[0m\n", .{});
 }
 
 fn printVersion() void {
@@ -607,6 +607,8 @@ fn printVersion() void {
     print("[simd: {}]\n", .{jpeg_simd});
     print("libwebp {d}.{d}.{d}\n", .{ webp_major, webp_minor, webp_patch });
     print("libavif {d}.{d}.{d}\n", .{ avif_major, avif_minor, avif_patch });
+    const jxl_version = c.JxlDecoderVersion();
+    print("libjxl {d}.{d}.{d}\n", .{ jxl_version / 1000000, jxl_version / 1000 % 1000, jxl_version % 1000 });
 }
 
 fn usageExtra(msg: []const u8) void {

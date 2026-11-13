@@ -17,7 +17,7 @@ options:
   -h, --help           show this help
   -v, --version        show version information
 
-sRGB PNG, PNM/PAM, QOI, JPEG, WebP, AVIF, or Y4M input expected
+sRGB PNG, PNM/PAM, QOI, JPEG, WebP, AVIF, JXL, or Y4M input expected
 ```
 
 Example output:
@@ -115,6 +115,7 @@ Compilation requires:
 - [libjpeg-turbo](https://libjpeg-turbo.org)
 - [libwebp](https://chromium.googlesource.com/webm/libwebp)
 - [libavif](https://github.com/AOMediaCodec/libavif)
+- [libjxl](https://github.com/libjxl/libjxl)
 
 Build locally:
 

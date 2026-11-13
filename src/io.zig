@@ -211,6 +211,66 @@ pub fn loadAVIF(allocator: std.mem.Allocator, sys_io: std.Io, path: []const u8) 
     };
 }
 
+pub fn loadJXL(allocator: std.mem.Allocator, sys_io: std.Io, path: []const u8) !Image {
+    const file = try std.Io.Dir.cwd().openFile(sys_io, path, .{});
+    defer file.close(sys_io);
+    const size = try file.length(sys_io);
+    const buf = try allocator.alloc(u8, size);
+    defer allocator.free(buf);
+    if (try file.readPositionalAll(sys_io, buf, 0) != buf.len) return error.UnexpectedEof;
+
+    const dec = c.JxlDecoderCreate(null) orelse return error.JxlCreateDecoderFailed;
+    defer c.JxlDecoderDestroy(dec);
+
+    if (c.JxlDecoderSubscribeEvents(dec, c.JXL_DEC_BASIC_INFO | c.JXL_DEC_COLOR_ENCODING | c.JXL_DEC_FULL_IMAGE) != c.JXL_DEC_SUCCESS)
+        return error.JxlSubscribeEventsFailed;
+    if (c.JxlDecoderSetInput(dec, buf.ptr, buf.len) != c.JXL_DEC_SUCCESS) return error.JxlSetInputFailed;
+    c.JxlDecoderCloseInput(dec);
+
+    var info: c.JxlBasicInfo = undefined;
+    var format: c.JxlPixelFormat = undefined;
+    var out_buf: ?[]u8 = null;
+    errdefer if (out_buf) |o| allocator.free(o);
+
+    // decode the first frame
+    while (true) {
+        switch (c.JxlDecoderProcessInput(dec)) {
+            c.JXL_DEC_BASIC_INFO => {
+                if (c.JxlDecoderGetBasicInfo(dec, &info) != c.JXL_DEC_SUCCESS) return error.JxlBasicInfoFailed;
+                format = .{
+                    .num_channels = info.num_color_channels + @as(u32, if (info.alpha_bits > 0) 1 else 0),
+                    .data_type = c.JXL_TYPE_UINT8,
+                    .endianness = c.JXL_NATIVE_ENDIAN,
+                    .@"align" = 0,
+                };
+            },
+            c.JXL_DEC_COLOR_ENCODING => {
+                // only converts XYB (lossy) images; others stay in their coded space like the other loaders
+                var srgb: c.JxlColorEncoding = undefined;
+                c.JxlColorEncodingSetToSRGB(&srgb, @intFromBool(info.num_color_channels == 1));
+                if (c.JxlDecoderSetPreferredColorProfile(dec, &srgb) != c.JXL_DEC_SUCCESS) return error.JxlSetColorProfileFailed;
+            },
+            c.JXL_DEC_NEED_IMAGE_OUT_BUFFER => {
+                var out_size: usize = 0;
+                if (c.JxlDecoderImageOutBufferSize(dec, &format, &out_size) != c.JXL_DEC_SUCCESS) return error.JxlOutBufferSizeFailed;
+                const o = try allocator.alloc(u8, out_size);
+                out_buf = o;
+                if (c.JxlDecoderSetImageOutBuffer(dec, &format, o.ptr, o.len) != c.JXL_DEC_SUCCESS) return error.JxlSetOutBufferFailed;
+            },
+            c.JXL_DEC_FULL_IMAGE, c.JXL_DEC_SUCCESS => break,
+            c.JXL_DEC_NEED_MORE_INPUT => return error.UnexpectedEof,
+            else => return error.JxlDecodeFailed,
+        }
+    }
+
+    return .{
+        .width = info.xsize,
+        .height = info.ysize,
+        .channels = @intCast(format.num_channels),
+        .data = out_buf orelse return error.JxlNoImageDecoded,
+    };
+}
+
 fn simpleImageToRaster(allocator: std.mem.Allocator, simple_in: imgio.Image) !Image {
     var simple = simple_in;
 
@@ -268,8 +328,10 @@ pub fn loadImage(allocator: std.mem.Allocator, sys_io: std.Io, path: []const u8)
         return loadWebP(allocator, sys_io, path)
     else if (hasExtension(path, ".avif"))
         return loadAVIF(allocator, sys_io, path)
+    else if (hasExtension(path, ".jxl"))
+        return loadJXL(allocator, sys_io, path)
     else {
-        print("Error: Unrecognized image format; fssimu2 supports PNG, PNM/PAM, QOI, JPG, WEBP, AVIF, or Y4M\n", .{});
+        print("Error: Unrecognized image format; fssimu2 supports PNG, PNM/PAM, QOI, JPG, WEBP, AVIF, JXL, or Y4M\n", .{});
         return error.UnrecognizedImageFormat;
     }
 }
