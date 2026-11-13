@@ -15,6 +15,8 @@ const RADIUS = 4;
 const VEC_LEN = 8;
 const F32x8 = @Vector(VEC_LEN, f32);
 const F32x4 = @Vector(4, f32);
+const F64x8 = @Vector(VEC_LEN, f64);
+const U32x8 = @Vector(VEC_LEN, u32);
 const F64x4 = @Vector(4, f64);
 
 pub const Workspace = struct {
@@ -22,8 +24,6 @@ pub const Workspace = struct {
     width: u32,
     height: u32,
     stride: u32,
-    plane_size: usize,
-    planes: []f16,
     temp: []f32,
     scratch: []f32,
 
@@ -33,8 +33,6 @@ pub const Workspace = struct {
             .width = 0,
             .height = 0,
             .stride = 0,
-            .plane_size = 0,
-            .planes = &[_]f16{},
             .temp = &[_]f32{},
             .scratch = &[_]f32{},
         };
@@ -43,32 +41,27 @@ pub const Workspace = struct {
     }
 
     pub fn deinit(self: *Workspace) void {
-        if (self.planes.len > 0) self.allocator.free(self.planes);
         if (self.temp.len > 0) self.allocator.free(self.temp);
         if (self.scratch.len > 0) self.allocator.free(self.scratch);
         self.* = undefined;
     }
 
     pub fn ensureCapacity(self: *Workspace, width: u32, height: u32) !void {
-        if (self.width == width and self.height == height and self.planes.len > 0) return;
+        if (self.width == width and self.height == height and self.temp.len > 0) return;
 
-        if (self.planes.len > 0) self.allocator.free(self.planes);
         if (self.temp.len > 0) self.allocator.free(self.temp);
         if (self.scratch.len > 0) self.allocator.free(self.scratch);
-
-        const pixels = @as(usize, width) * @as(usize, height);
-        const total_floats: usize = pixels * 3 * 2;
-        const plane_alloc = try self.allocator.alignedAlloc(f16, .of(f16), total_floats);
+        self.temp = &[_]f32{};
+        self.scratch = &[_]f32{};
 
         const wh: usize = @as(usize, width) * @as(usize, height);
         const temp_alloc = try self.allocator.alignedAlloc(f32, .of(f32), wh * 20);
+        errdefer self.allocator.free(temp_alloc);
         const scratch_alloc = try self.allocator.alignedAlloc(f32, .of(f32), width);
 
         self.width = width;
         self.height = height;
         self.stride = width;
-        self.plane_size = pixels;
-        self.planes = plane_alloc;
         self.temp = temp_alloc;
         self.scratch = scratch_alloc;
     }
@@ -93,33 +86,19 @@ pub fn computeSsimu2WithWorkspace(
 
     try workspace.ensureCapacity(width, height);
 
-    var ref_planes: [3][]f16 = undefined;
-    var dist_planes: [3][]f16 = undefined;
-    {
-        var off: usize = 0;
-        inline for (0..3) |i| {
-            ref_planes[i] = workspace.planes[off .. off + workspace.plane_size];
-            off += workspace.plane_size;
-        }
-        inline for (0..3) |i| {
-            dist_planes[i] = workspace.planes[off .. off + workspace.plane_size];
-            off += workspace.plane_size;
-        }
+    // linear RGB is written straight into the first six planes of `temp`,
+    // which processWithScratch reads as its two input images
+    var ref_planes: [3][]f32 = undefined;
+    var dist_planes: [3][]f32 = undefined;
+    inline for (0..3) |i| {
+        ref_planes[i] = workspace.temp[i * pixels ..][0..pixels];
+        dist_planes[i] = workspace.temp[(3 + i) * pixels ..][0..pixels];
     }
 
     scl.sRGBInterleavedToPlanarLinear(reference, ref_planes, width, height, channels);
     scl.sRGBInterleavedToPlanarLinear(distorted, dist_planes, width, height, channels);
 
-    const ref_const: [3][]const f16 = .{
-        ref_planes[0], ref_planes[1], ref_planes[2],
-    };
-    const dist_const: [3][]const f16 = .{
-        dist_planes[0], dist_planes[1], dist_planes[2],
-    };
-
     return processWithScratch(
-        ref_const,
-        dist_const,
         workspace.stride,
         width,
         height,
@@ -439,73 +418,68 @@ const OPSIN_ABSORBANCE_MATRIX = [_]f32{
 const OPSIN_ABSORBANCE_BIAS: f32 = K_D0;
 const ABSORBANCE_BIAS: f32 = -K_D1;
 
-inline fn cbrtVec(x: f32) f32 {
-    return std.math.lossyCast(f32, math.cbrt(x));
-}
-
-inline fn opsinAbsorbance(rgb: [3]f32) [3]f32 {
-    var out: [3]f32 = undefined;
-    const r = rgb[0];
-    const g = rgb[1];
-    const b = rgb[2];
-    out[0] = @mulAdd(f32, OPSIN_ABSORBANCE_MATRIX[0], r, @mulAdd(f32, OPSIN_ABSORBANCE_MATRIX[1], g, @mulAdd(f32, OPSIN_ABSORBANCE_MATRIX[2], b, OPSIN_ABSORBANCE_BIAS)));
-    out[1] = @mulAdd(f32, OPSIN_ABSORBANCE_MATRIX[3], r, @mulAdd(f32, OPSIN_ABSORBANCE_MATRIX[4], g, @mulAdd(f32, OPSIN_ABSORBANCE_MATRIX[5], b, OPSIN_ABSORBANCE_BIAS)));
-    out[2] = @mulAdd(f32, OPSIN_ABSORBANCE_MATRIX[6], r, @mulAdd(f32, OPSIN_ABSORBANCE_MATRIX[7], g, @mulAdd(f32, OPSIN_ABSORBANCE_MATRIX[8], b, OPSIN_ABSORBANCE_BIAS)));
-    return out;
-}
-
-inline fn mixedToXYB(mixed: [3]f32) [3]f32 {
-    return .{
-        V05 * (mixed[0] - mixed[1]),
-        V05 * (mixed[0] + mixed[1]),
-        mixed[2],
-    };
-}
-
-inline fn linearRGBtoXYB(input: [3]f32) [3]f32 {
-    var mixed = opsinAbsorbance(input);
-    var i: u32 = 0;
-    while (i < 3) : (i += 1) {
-        if (mixed[i] < V00) mixed[i] = V00;
-        mixed[i] = cbrtVec(mixed[i]) + ABSORBANCE_BIAS;
+/// Same operations as std.math.cbrt for f32, so results are bit-identical.
+/// Only valid for positive normal inputs: xybVec always passes at least OPSIN_ABSORBANCE_BIAS.
+inline fn cbrtVec(x: F32x8) F32x8 {
+    const bits: U32x8 = @bitCast(x);
+    const seed: F32x8 = @bitCast(bits / @as(U32x8, @splat(3)) + @as(U32x8, @splat(709958130)));
+    const xd: F64x8 = x;
+    var t: F64x8 = seed;
+    inline for (0..2) |_| {
+        const r = t * t * t;
+        t = t * (xd + xd + r) / (xd + r + r);
     }
-    return mixedToXYB(mixed);
+    return @floatCast(t);
 }
 
-inline fn makePositiveXYB(xyb_in: *[3]f32) void {
-    // Safely dereference the pointer into a local array, mutate, then write back.
-    var arr = xyb_in.*;
-    arr[2] = (arr[2] - arr[1]) + V055;
-    arr[0] = arr[0] * V140 + V042;
-    arr[1] = arr[1] + V001;
-    xyb_in.* = arr;
+test cbrtVec {
+    var x: f32 = OPSIN_ABSORBANCE_BIAS;
+    while (x < 1.01) : (x += 0.000137) {
+        const got: [VEC_LEN]f32 = cbrtVec(@splat(x));
+        try std.testing.expectEqual(math.cbrt(x), got[0]);
+    }
 }
 
-inline fn xyb(src: [3][]const f32, dst: [3][]f32, idx: usize) void {
-    const rgb = [3]f32{
-        src[0][idx],
-        src[1][idx],
-        src[2][idx],
-    };
-    var out = linearRGBtoXYB(rgb);
-    makePositiveXYB(&out);
+inline fn splat(v: f32) F32x8 {
+    return @splat(v);
+}
+
+/// Linear RGB to the positive XYB that the metric works in.
+inline fn xybVec(rgb: [3]F32x8) [3]F32x8 {
+    var mixed: [3]F32x8 = undefined;
     inline for (0..3) |i| {
-        dst[i][idx] = out[i];
+        const m = OPSIN_ABSORBANCE_MATRIX[i * 3 ..][0..3];
+        const absorbed = @mulAdd(F32x8, splat(m[0]), rgb[0], @mulAdd(F32x8, splat(m[1]), rgb[1], @mulAdd(F32x8, splat(m[2]), rgb[2], splat(OPSIN_ABSORBANCE_BIAS))));
+        mixed[i] = cbrtVec(@max(absorbed, splat(V00))) + splat(ABSORBANCE_BIAS);
     }
+    const x = splat(V05) * (mixed[0] - mixed[1]);
+    const y = splat(V05) * (mixed[0] + mixed[1]);
+    return .{
+        x * splat(V140) + splat(V042),
+        y + splat(V001),
+        (mixed[2] - y) + splat(V055),
+    };
 }
 
 inline fn toXYB(srcp: [3][]const f32, dstp: [3][]f32, stride: u32, w: u32, h: u32) void {
-    var src = srcp;
-    var dst = dstp;
-    var y: u32 = 0;
+    var y: usize = 0;
     while (y < h) : (y += 1) {
-        var x: u32 = 0;
-        while (x < w) : (x += 1) {
-            xyb(src, dst, @intCast(x));
+        const row = y * stride;
+        var x: usize = 0;
+        while (x + VEC_LEN <= w) : (x += VEC_LEN) {
+            const out = xybVec(.{ loadF32x8(srcp[0], row + x), loadF32x8(srcp[1], row + x), loadF32x8(srcp[2], row + x) });
+            inline for (0..3) |i| storeF32x8(dstp[i], row + x, out[i]);
         }
-        inline for (0..3) |i| {
-            src[i] = src[i][stride..];
-            dst[i] = dst[i][stride..];
+        if (x < w) {
+            // row tail: pad with black so it goes through the same vector code
+            const n = w - x;
+            var in: [3][VEC_LEN]f32 = @splat(@splat(0.0));
+            inline for (0..3) |i| @memcpy(in[i][0..n], srcp[i][row + x ..][0..n]);
+            const out = xybVec(.{ in[0], in[1], in[2] });
+            inline for (0..3) |i| {
+                const lanes: [VEC_LEN]f32 = out[i];
+                @memcpy(dstp[i][row + x ..][0..n], lanes[0..n]);
+            }
         }
     }
 }
@@ -726,28 +700,9 @@ inline fn downscale(src: [3][]f32, dst: [3][]f32, src_stride: u32, in_w: u32, in
     }
 }
 
-fn process(
-    allocator: std.mem.Allocator,
-    srcp1: [3][]const f16,
-    srcp2: [3][]const f16,
-    stride: u32,
-    w: u32,
-    h: u32,
-    error_map: ?[]u32,
-) f64 {
-    const wh: u32 = stride * h;
-    const error_map_count: u32 = if (error_map != null) 2 else 0; // error_accum and error_scale
-    const temp_alloc = allocator.alignedAlloc(f32, .of(f32), wh * (18 + error_map_count)) catch unreachable;
-    defer allocator.free(temp_alloc);
-    const scratch = allocator.alignedAlloc(f32, .of(f32), stride) catch unreachable;
-    defer allocator.free(scratch);
-
-    return processWithScratch(srcp1, srcp2, stride, w, h, error_map, temp_alloc, scratch);
-}
-
+/// The first six planes of `temp` must hold the linear RGB of the reference
+/// and distorted images (three planes each, `stride * h` floats per plane).
 fn processWithScratch(
-    srcp1: [3][]const f16,
-    srcp2: [3][]const f16,
     stride: u32,
     w: u32,
     h: u32,
@@ -791,13 +746,6 @@ fn processWithScratch(
     const tmpps22 = temp6x3[4][2];
     const tmpps12 = temp6x3[5][0];
     const tmppmu1 = temp6x3[5][1];
-
-    inline for (0..3) |i| {
-        for (srcp1[i], 0..) |v, j|
-            srcp1b[i][j] = @floatCast(v);
-        for (srcp2[i], 0..) |v, j|
-            srcp2b[i][j] = @floatCast(v);
-    }
 
     var plane_avg_ssim: [6][6]f64 = std.mem.zeroes([6][6]f64);
     var plane_avg_edge: [6][12]f64 = std.mem.zeroes([6][12]f64);
