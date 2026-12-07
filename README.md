@@ -1,271 +1,194 @@
 # fssimu2
 
-Fast [SSIMULACRA2](https://github.com/cloudinary/ssimulacra2/tree/main)
-derivative implementation in Zig.
+Fast [SSIMULACRA2](https://github.com/cloudinary/ssimulacra2) implementation in Zig 0.17 with a CLI, Zig package, and C ABI. Scores sRGB still images (PNG, PNM/PAM, QOI, JPEG, WebP, AVIF, JXL) and 4:2:0 BT.709 Y4M video, and optionally outputs per-pixel Turbo error maps.
 
-## Usage
+> **Fork Notice:** Modified fork of [gianni-rosato/fssimu2](https://github.com/gianni-rosato/fssimu2) (Apache 2.0), updated to Zig 0.17 with JPEG XL input, system `zlib`, and a rewritten multi-threaded SIMD core.
 
-```sh
-fssimu2 | [version]
+## Performance & Memory
 
-usage:
-  fssimu2 [options] <reference> <distorted>
+Tested on Linux (**AMD Ryzen 5 5600G**, 6C/12T, Zen 3, boost off), median of 7 runs after 1 warmup (3–5 runs for slow cases), peak RSS via `wait4`:
 
-options:
-  --json               output result as json
-  --err-map <out>      save error map to .png/.tga
-  -t, --threads <n>    worker threads (default: CPU threads; images use up to 2)
-  -h, --help           show this help
-  -v, --version        show version information
+- **Reference `ssimulacra2`**: [cloudinary/ssimulacra2](https://github.com/cloudinary/ssimulacra2) (`Release`, GCC 16.2.1)
+- **Upstream `fssimu2 0.2.0`**: [gianni-rosato/fssimu2](https://github.com/gianni-rosato/fssimu2) (`9883fc8`, Zig 0.16.0, `--release=fast`)
+- **This fork**: `tmp-buf/fssimu2` (Zig 0.17.1, `--release=fast`)
 
-sRGB PNG, PNM/PAM, QOI, JPEG, WebP, AVIF, JXL, or Y4M input expected
-```
+PAM inputs are raw RGB, isolating metric and memory cost from image codec decoding.
 
-Example output:
+### Still Images
 
-```sh
-$ ./fssimu2 ref.png dst.png
-79.83781132
-```
+| Workload | Reference `ssimulacra2` | Upstream `fssimu2 0.2.0` | This Fork (`-t 1`) | This Fork (default) | Speedup vs Ref / Upstream |
+|---|---:|---:|---:|---:|---:|
+| **4K PAM** (`3840×2160`) | 1422.0 ms · 1209 MiB | 958.5 ms · 709 MiB | 114.9 ms · 79 MiB | **44.4 ms · 89 MiB** | **32.0× / 21.6×** |
+| **4K PAM `--err-map`** (`.tga`) | — | 1444.0 ms · 804 MiB | — | **133.6 ms**¹ · **129 MiB** | — / **10.8×** |
+| **1080p PAM** (`1920×1080`) | 357.0 ms · 314 MiB | 237.3 ms · 182 MiB | 33.2 ms · 25 MiB | **17.8 ms · 31 MiB** | **20.0× / 13.3×** |
+| **1080p PNG** (`1920×1080`) | 439.8 ms · 329 MiB | 300.4 ms · 176 MiB | — | **59.7 ms · 31 MiB** | **7.4× / 5.0×** |
 
-## Performance
+¹ Minimum wall time `101.2 ms` (`14.3×` vs upstream); median includes occasional 33 MiB TGA disk writeback. On a single thread (`-t 1`), 4K PAM is `12.4×` faster than reference (`15.4×` lower peak RSS) and `8.3×` faster than upstream (`9.0×` lower peak RSS).
 
-Performance tested on the Intel Core i7 13700k using a 3840x2160 test image. The
-numbers indicate that this implementation is up to 40% faster (~30% lower wall
-clock time) and uses almost 45% less memory compared to the
-[reference implementation](https://github.com/cloudinary/ssimulacra2). PAM
-images are raw RGB with a simple header, so image decode time isn't factored
-into this benchmark.
+### Video (1080p Y4M, 60 frames)
 
-```
-poop "ssimulacra2 medium.pam i.pam" "./fssimu2 medium.pam i.pam"
-Benchmark 1 (9 runs): ssimulacra2 medium.pam i.pam
-  measurement          mean ± σ            min … max           outliers         delta
-  wall_time           615ms ± 12.4ms     601ms …  637ms          0 ( 0%)        0%
-  peak_rss           1.30GB ± 1.65MB    1.30GB … 1.31GB          1 (11%)        0%
-  cpu_cycles         2.83G  ± 42.9M     2.80G  … 2.92G           0 ( 0%)        0%
-  instructions       6.61G  ± 21.9M     6.57G  … 6.62G           2 (22%)        0%
-  cache_references    113M  ±  664K      112M  …  114M           2 (22%)        0%
-  cache_misses       65.5M  ±  296K     64.9M  … 65.7M           0 ( 0%)        0%
-  branch_misses       198K  ± 25.2K      164K  …  220K           0 ( 0%)        0%
-Benchmark 2 (12 runs): ./fssimu2 medium.pam i.pam
-  measurement          mean ± σ            min … max           outliers         delta
-  wall_time           429ms ± 9.27ms     419ms …  447ms          0 ( 0%)        ⚡- 30.2% ±  1.6%
-  peak_rss            722MB ±  146KB     721MB …  722MB          1 ( 8%)        ⚡- 44.6% ±  0.1%
-  cpu_cycles         2.03G  ± 40.3M     2.00G  … 2.11G           2 (17%)        ⚡- 28.3% ±  1.3%
-  instructions       4.26G  ± 3.76M     4.26G  … 4.27G           0 ( 0%)        ⚡- 35.5% ±  0.2%
-  cache_references   73.9M  ±  170K     73.6M  … 74.1M           2 (17%)        ⚡- 34.6% ±  0.4%
-  cache_misses       34.2M  ±  479K     33.2M  … 34.7M           2 (17%)        ⚡- 47.8% ±  0.6%
-  branch_misses       180K  ± 14.9K      166K  …  203K           0 ( 0%)          -  8.9% ±  9.3%
-```
+| Workload | Upstream `fssimu2 0.2.0` | This Fork | Speedup | Peak RSS |
+|---|---:|---:|---:|---:|
+| **1080p Y4M 60f (`-t 1`)** | 9699.1 ms · 182 MiB | **1257.4 ms · 19 MiB** | **7.7×** | **9.4× lower** |
+| **1080p Y4M 60f (`-t 12`)** | 2127.0 ms · 2315 MiB | **263.6 ms** (~228 FPS) · **168 MiB** | **8.1×** | **13.8× lower** |
 
-Conformance to the reference SSIMULACRA2 implementation can be tested with
-`validate.py` by supplying the `fssimu2` binary.
+## Conformance
 
-`validate.py` requires [`uv`](https://docs.astral.sh/uv/) and
-[`libjxl`](https://github.com/libjxl/libjxl).
+Evaluated on [gb82-image-set](https://github.com/gianni-rosato/gb82-image-set) (25 photographic PNGs × `cjxl -d {1.0, 2.0, 4.0}` decoded via `djxl` = **75 pairs**, matching `scripts/validate.py`):
+
+| Comparison (75 pairs) | Mean Diff | Mean Abs Diff | Diff Stddev | Max Abs Diff | PCC | SRCC | KRCC |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Upstream `0.2.0` vs Reference | -0.6400 (-0.821%) | 0.6777 | 0.5420 | 1.8037 | 0.999513 | 0.998464 | 0.979099 |
+| **This fork vs Reference** | **-0.6311 (-0.810%)** | **0.6706** | **0.5407** | **1.8092** | **0.999498** | **0.998378** | **0.977658** |
+| **This fork vs Upstream `0.2.0`** | **+0.0089 (+0.011%)** | **0.0242** | **0.0385** | **0.1405** | **0.999991** | **0.999886** | **0.997117** |
+
+Identical inputs score an exact **`100.00000000`**. Single-threaded (`-t 1`) and multi-threaded runs are deterministic. Run conformance locally with [`uv`](https://docs.astral.sh/uv/) and [`libjxl`](https://github.com/libjxl/libjxl):
 
 ```sh
-validate.py --custom ~/git-cloning/fssimu2/zig-out/bin/fssimu2 ~/git-cloning/gb82-image-set/png/*
+scripts/validate.py --custom ./zig-out/bin/fssimu2 /path/to/gb82-image-set/png/*
 ```
 
-Output on the [gb82 image set](https://github.com/gianni-rosato/gb82-image-set)
-invoking the above command:
+## Optimizations
 
-```
-SAMPLES: 75
-LEVELS: 1.0 2.0 4.0
+- **Dead-weight pruning**: Skips inactive scales, planes, and sub-norms at comptime (scale 5, `X`/`B` at scale 0, and `B` at scales 1–2).
+- **4-channel SSIM blur collapse**: Replaces separate `blur(a²)` and `blur(b²)` passes with `blur(0.5·(a² + b²))` and `C2/2`, cutting Gaussian blur channels from 5 to 4 with zero accuracy loss and exact `100.0` identity.
+- **L1d-resident tiled pipeline**: Fuses horizontal blur, 9-row ring buffer, vertical blur, SSIM, and edge-map scoring inside a ~27.8 KiB `TileState` with a zero-copy `raw_ring` and 256-row outer banding to avoid 4K DTLB thrashing.
+- **SIMD math**: Single-`cbrt` scale-0 luminance (`Y`), AVX2 `vpermps` exponent-table `cbrtVec` with a degree-4 Estrin minimax polynomial (max rel err `9.4e-6`, portable fallback on non-AVX2), piecewise degree-4 Estrin sRGB linearization, and AVX `vrcpps` + Newton-Raphson division.
+- **`f16` pyramid storage**: Stores scales 1–4 linear-RGB pyramids in `f16` on targets with hardware F16C or AArch64 FP16 (`f32` fallback otherwise), halving pyramid memory and L3 bandwidth.
+- **Full multi-core scaling**: Schedules scales 0–2, fused L2-warm scale 1→2 downscaling, and error-map generation across all threads via dynamic atomic row-band work-stealing and a Linux `futex` barrier (`yield` fallback on non-Linux).
+- **Fused BT.709 YUV420 scoring**: Decodes YUV420 planes directly into L1d linear-RGB tiles using pre-folded affine coefficients, eliminating full-frame RGB buffers.
+- **Error maps & I/O**: Replaces per-pixel `powf` with a comptime 4096-entry `sqrt`-indexed LUT + exact 257-entry monotone threshold refinement; vectorizes 2×/4× bilinear upscaling; reuses the caller's `error_map` buffer in-place; streams TGA via SIMD `vpshufb` chunks; passes little-endian PNG error maps zero-copy; uses a single-allocation P7/P6/P5 reader and SSE4.1/SSSE3 `libspng`.
 
-== custom vs ref ==
- pairs: 75
- ref mean: 77.5166  std: 10.6811
- custom mean: 77.0059  std: 11.1468
- mean diff (other - ref): -0.510732
- diff stddev: 0.542364
- diff stderr: 0.0626268
- percentage error (mean diff / ref mean): 0.659%
- max absolute error: 1.90087
+## Build & Install
 
-== correlation ==
- PCC (Pearson): 0.999676
- SRCC (Spearman): 0.999061
- KRCC (Kendall): 0.982703
-```
+### Requirements
 
-## Error Map
+- [Zig](https://ziglang.org/download/) `0.17.x`
+- [libjpeg-turbo](https://libjpeg-turbo.org), [libwebp](https://chromium.googlesource.com/webm/libwebp), [libavif](https://github.com/AOMediaCodec/libavif), [libjxl](https://github.com/libjxl/libjxl), [zlib](https://zlib.net)
 
-The library optionally allows specifying an error map output image as either an
-uncompressed `.tga` (Targa) or PNG.
-
-Error maps use the
-[Turbo](https://research.google/blog/turbo-an-improved-rainbow-colormap-for-visualization/)
-color map for error visualization, which emphasizes visually obvious errors
-well.
-
-An example output is provided here, generated using
-`./fssimu2 --err-map map.png ref.png dst_bad.png` which resulted in a score of
-`49.37005220`.
-
-![Sample Error Map](./map.webp)
-
-## Compilation
-
-Compilation requires:
-
-- Zig (version [0.15.x](https://ziglang.org/download/0.15.2/release-notes.html))
-- [libjpeg-turbo](https://libjpeg-turbo.org)
-- [libwebp](https://chromium.googlesource.com/webm/libwebp)
-- [libavif](https://github.com/AOMediaCodec/libavif)
-- [libjxl](https://github.com/libjxl/libjxl)
-- [zlib](https://zlib.net)
-
-Build locally:
+### Build
 
 ```sh
 zig build --release=fast
 ```
 
-The binary will emit to `zig-out/bin/fssimu2`. The library will emit to
-`zig-out/lib/libssimu2.so` (or `.dylib` on macOS, `.dll` on Windows) and the
-include will be copied to `zig-out/include/ssimu2.h`.
+Default builds target `-Dcpu=native` (enabling host SIMD such as AVX2/FMA/F16C or FP16). Pass `-Dcpu=baseline` for portable binaries.
 
-Build and install to `/usr/local/`
+Outputs in `zig-out/`:
+- `bin/fssimu2` — CLI executable
+- `lib/libssimu2.{so,dylib,dll}` — C ABI shared library
+- `include/ssimu2.h` — C header
+- `lib/pkgconfig/ssimu2.pc` — relocatable `pkg-config` file
+
+Install system-wide:
 
 ```sh
 zig build --release=fast --prefix /usr/local
 ```
 
-## Library Usage
+## Usage
 
-`fssimu2` provides a C-compatible ABI with the `ssimu2.h` include file, as well
-as a Zig package for use with Zig's dependency management system.
+```sh
+fssimu2 [options] <reference> <distorted>
+
+options:
+  --json                 output result as json
+  --err-map <out>        save error map to .png/.tga (still images only)
+  -t, --threads <n>      worker threads (default: CPU threads)
+  -h, --help             show this help
+  -v, --version          show version information
+```
+
+Supported inputs: sRGB PNG, PNM/PAM, QOI, JPEG, WebP, AVIF, JXL, and 4:2:0 BT.709 Y4M (8/9/10/12/16-bit; limited range by default, full range when `XCOLORRANGE=FULL` is present).
+
+```sh
+# Still image score
+./zig-out/bin/fssimu2 ref.png dst.png
+
+# Still image with JSON output and Turbo error map
+./zig-out/bin/fssimu2 --json --err-map err.png ref.png dst.png
+
+# Y4M video score (reports avg, stddev, median, p5, p95, min, max)
+./zig-out/bin/fssimu2 -t 12 ref.y4m dst.y4m
+```
+
+### Error Map
+
+`--err-map <out>` writes a per-pixel [Turbo](https://research.google/blog/turbo-an-improved-rainbow-colormap-for-visualization/) error map as PNG or uncompressed 32-bit TGA. Example (`./fssimu2 --err-map map.png ref.png dst_bad.png`, score `49.37005220`):
+
+![Sample Error Map](./map.webp)
+
+## Library Usage
 
 ### Zig
 
-Adding the `fssimu2` dependency allows your Zig project to make use of the
-public `computeSsimu2()` in `ssimulacra2.zig`.
-
-```zig
-pub fn computeSsimu2(
-    allocator: std.mem.Allocator,
-    reference: []const u8,
-    distorted: []const u8,
-    width: u32,
-    height: u32,
-    channels: u32,
-    error_map: ?[]u32,
-) Ssimu2Error!f64 {
-...
-```
-
-In order to add it to your project, follow the steps below.
-
-1. Run one of the following commands:
+1. Fetch the package:
    ```sh
-   # Pull from latest `main`
-   zig fetch --save https://github.com/gianni-rosato/fssimu2/archive/refs/heads/main.tar.gz
-   # Pull from a specific tag
-   zig fetch --save https://github.com/gianni-rosato/fssimu2/archive/refs/tags/0.2.0.tar.gz
+   zig fetch --save git+https://github.com/tmp-buf/fssimu2.git
    ```
 
-2. Add these lines somewhere in the `build()` function in `build.zig` to expose
-   the module to the build system:
+2. Expose the module in `build.zig`:
    ```zig
    const fssimu2 = b.dependency("fssimu2", .{
        .target = target,
        .optimize = optimize,
    });
-   ```
-
-3. Link the module to your library or binary:
-   ```zig
    bin.root_module.addImport("fssimu2", fssimu2.module("fssimu2"));
-   bin.linkLibrary(fssimu2.artifact("ssimu2"));
-   // ^ Put these before `b.installArtifact(bin);`
    ```
 
-Now, you can import the SSIMULACRA2 computation like so:
+3. Call the exported functions from `@import("fssimu2")`:
+   - `computeSsimu2(allocator, ref, dist, w, h, channels, error_map)` — single-threaded score (+ optional error map)
+   - `computeSsimu2Threaded(allocator, ref, dist, w, h, channels, error_map, max_threads)` — multi-threaded score (+ optional error map)
+   - `computeSsimu2Parallel(allocator, ref, dist, w, h, channels)` — multi-threaded using all CPU threads
+   - `computeSsimu2WithWorkspace(&ws, ref, dist, w, h, channels, error_map)` — reusable `Workspace` for frame loops
+   - `computeSsimu2Yuv420WithWorkspace(&ws, ref_yuv, dist_yuv, w, h)` — direct 8-bit 4:2:0 BT.709 scoring
 
-```zig
-const fssimu2 = @import("fssimu2");
-```
+### C ABI
 
-### C
-
-Once you've compiled and installed `fssimu2`, include the header in any relevant
-file to get started:
-
-```c
-#include <ssimu2.h>
-```
-
-The exposed functionality is as follows:
+Include `<ssimu2.h>` and link with `-lssimu2` (or `pkg-config --cflags --libs ssimu2`):
 
 ```c
-// Compute a SSIMULACRA2 score
-// The caller must ensure that the reference and distorted buffers
-// are at least (width * height * channels) bytes long. If not,
-// could lead to UB in ReleaseFast
+#define SSIMU2_OK 0
+#define SSIMU2_INVALID_CHANNELS 1
+#define SSIMU2_OUT_OF_MEMORY 2
+
+// channels must be 3 (RGB) or 4 (RGBA; alpha is ignored).
+// reference and distorted must hold at least (width * height * channels) bytes.
 int ssimulacra2_score(
     const uint8_t *reference,
     const uint8_t *distorted,
-    const unsigned width,
-    const unsigned height,
-    const unsigned channels,
+    unsigned width,
+    unsigned height,
+    unsigned channels,
     double *out_score
 );
 
-// Compute a SSIMULACRA2 score with distortion map
-// The caller must ensure that the reference and distorted buffers
-// are at least (width * height * channels) bytes long.
-// The error_map buffer must be at least (width * height * 4) bytes long
-// and will be filled with RGBA values representing the distortion map.
+// error_map must hold at least (width * height) uint32_t RGBA pixels.
 int ssimulacra2_score_with_map(
     const uint8_t *reference,
     const uint8_t *distorted,
-    const unsigned width,
-    const unsigned height,
-    const unsigned channels,
+    unsigned width,
+    unsigned height,
+    unsigned channels,
     double *out_score,
     uint32_t *error_map
 );
 ```
 
-Builds will require `-lssimu2` passed to the compiler.
-
-### Example Usage
-
-An example C program is provided in the `c_abi_example/` directory, featuring a
-simple PAM decoder and SSIMULACRA2 computation. See the `test.c` file for usage.
-
-In order to build the test example, enter the `c_abi_example/` dir and run:
+Build and run the examples in `c_abi_example/`:
 
 ```sh
+cd c_abi_example
 cc test.c pam_dec.c -I../zig-out/include -L../zig-out/lib -lssimu2 -o test
-# Set library path for Linux
-LD_LIBRARY_PATH=../zig-out/lib ./test ref.pam dst.pam
-# Set library path for macOS
-DYLD_LIBRARY_PATH=../zig-out/lib ./test ref.pam dst.pam
-```
-
-For the error map example, enter the `c_abi_example/` dir and run:
-
-```sh
 cc test_with_map.c pam_dec.c -I../zig-out/include -L../zig-out/lib -lssimu2 -o test_map
-# Set library path for Linux
-LD_LIBRARY_PATH=../zig-out/lib ./test_map ref.pam dst.pam
-# Set library path for macOS
-DYLD_LIBRARY_PATH=../zig-out/lib ./test_map ref.pam dst.pam
-```
 
-When fssimu2 is properly installed system-wide, the library path specifier isn't
-needed.
+# Linux (use DYLD_LIBRARY_PATH on macOS; omit if installed system-wide)
+LD_LIBRARY_PATH=../zig-out/lib ./test ref.pam dst.pam
+LD_LIBRARY_PATH=../zig-out/lib ./test_map ref.pam dst.pam map.pam
+```
 
 ## License
 
-This project is under the Apache 2.0 license. More details in
-[LICENSE](./LICENSE).
+Apache 2.0 — see [LICENSE](./LICENSE).
 
-This project uses code from [libspng](https://libspng.org) and
-[vapoursynth-zip](https://github.com/dnjulek/vapoursynth-zip). Special thanks to
-the authors. Licenses for third party code are included in the `legal/` folder.
+Forked from [gianni-rosato/fssimu2](https://github.com/gianni-rosato/fssimu2). Includes code from [libspng](https://libspng.org) and [vapoursynth-zip](https://github.com/dnjulek/vapoursynth-zip); third-party licenses are in `legal/`.

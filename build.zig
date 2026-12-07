@@ -143,7 +143,7 @@ pub fn build(b: *std.Build) void {
         \\Name: ssimu2
         \\Description: Fast SSIMULACRA2 implementation
         \\Version: @version@
-        \\URL: https://github.com/gianni-rosato/fssimu2
+        \\URL: https://github.com/tmp-buf/fssimu2
         \\License: Apache-2.0
         \\
         \\Cflags: -I${includedir}
