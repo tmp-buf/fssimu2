@@ -26,7 +26,6 @@
 #define SPNG_VERSION_MINOR 7
 #define SPNG_VERSION_PATCH 4
 
-#define SPNG_USE_MINIZ 1
 #define SPNG_MULTITHREADING 1
 
 enum spng_errno {

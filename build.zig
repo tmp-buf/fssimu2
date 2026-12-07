@@ -66,13 +66,10 @@ pub fn build(b: *std.Build) void {
             .strip = strip,
         }),
     });
-    const spng_sources = [_][]const u8{
-        "third-party/libspng/spng.c",
-        "third-party/libminiz/miniz.c",
-    };
     spng.root_module.linkSystemLibrary("c", .{});
     spng.root_module.linkSystemLibrary("m", .{});
-    spng.root_module.addCSourceFiles(.{ .files = &spng_sources });
+    spng.root_module.linkSystemLibrary("z", .{});
+    spng.root_module.addCSourceFiles(.{ .files = &.{"third-party/libspng/spng.c"} });
     spng.root_module.addIncludePath(b.path("third-party/"));
 
     const c_headers = b.addTranslateC(.{
@@ -106,6 +103,7 @@ pub fn build(b: *std.Build) void {
     bin.root_module.linkSystemLibrary("jpeg", .{});
     bin.root_module.linkSystemLibrary("webp", .{});
     bin.root_module.linkSystemLibrary("avif", .{});
+    bin.root_module.linkSystemLibrary("jxl", .{});
 
     b.installArtifact(bin);
 
@@ -127,10 +125,10 @@ pub fn build(b: *std.Build) void {
 
     // pkg-config
     const pc_contents =
-        \\prefix=@prefix@
+        \\prefix=${pcfiledir}/../..
         \\exec_prefix=${prefix}
-        \\libdir=@libdir@
-        \\includedir=@includedir@
+        \\libdir=${prefix}/lib
+        \\includedir=${prefix}/include
         \\
         \\Name: ssimu2
         \\Description: Fast SSIMULACRA2 implementation
@@ -145,14 +143,8 @@ pub fn build(b: *std.Build) void {
         \\
     ;
 
-    const prefix = b.install_prefix;
-    const libdir = b.fmt("{s}/lib", .{prefix});
-    const includedir = b.fmt("{s}/include", .{prefix});
-
-    const pc_1 = replaceAllOwned(b.allocator, pc_contents, "@prefix@", prefix) catch pc_contents;
-    const pc_2 = replaceAllOwned(b.allocator, pc_1, "@libdir@", libdir) catch pc_1;
-    const pc_3 = replaceAllOwned(b.allocator, pc_2, "@includedir@", includedir) catch pc_2;
-    const pc_out = replaceAllOwned(b.allocator, pc_3, "@version@", version) catch pc_3;
+    // Install prefix is unknown at configure time; pcfiledir keeps the .pc relocatable.
+    const pc_out = replaceAllOwned(b.allocator, pc_contents, "@version@", version) catch pc_contents;
 
     const write_pc = std.Build.Step.WriteFile.create(b);
     _ = std.Build.Step.WriteFile.add(write_pc, "ssimu2.pc", pc_out);

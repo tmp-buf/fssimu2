@@ -15,62 +15,128 @@ const RADIUS = 4;
 const VEC_LEN = 8;
 const F32x8 = @Vector(VEC_LEN, f32);
 const F32x4 = @Vector(4, f32);
+const U32x8 = @Vector(VEC_LEN, u32);
 const F64x4 = @Vector(4, f64);
+
+/// Target size, in floats, of one strip of one plane. Each scale is processed
+/// in strips of this many pixels so the working set stays in cache.
+const strip_budget_floats: usize = 16 * 1024;
+const MIN_STRIP_ROWS = 4;
+/// Rows the XYB ring holds beyond one strip: a blur halo above and below,
+/// plus one row to keep the rows produced so far even, plus one spare.
+const WIN_EXTRA_ROWS = 2 * RADIUS + 2;
+/// Rows of linear RGB produced at once beyond one strip (first strip: lower halo).
+const LIN_EXTRA_ROWS = RADIUS + 2;
+
+fn stripRows(stride: u32, h: u32) u32 {
+    const rows = strip_budget_floats / @max(stride, 1);
+    return @intCast(@min(@max(rows, MIN_STRIP_ROWS), h));
+}
+
+/// Upper bound of `stripRows(stride, h) * stride` over every scale of an image `width` wide.
+fn maxStripFloats(width: u32) usize {
+    return @max(strip_budget_floats, @as(usize, MIN_STRIP_ROWS) * width);
+}
+
+/// Per-strip buffers, carved out of `Workspace.strip`.
+const StripBuffers = struct {
+    /// product of two XYB planes, with blur halo
+    prod: []f32,
+    /// s11, s22, s12, mu1, mu2
+    blurred: [5][]f32,
+    /// ring of the most recent XYB rows, per image
+    win: [2][3][]f32,
+    /// linear RGB rows of scale 0, per image
+    lin: [2][3][]f32,
+
+    fn floats(width: u32) usize {
+        const m = maxStripFloats(width);
+        const w: usize = width;
+        return (m + 2 * RADIUS * w) + 5 * m + 6 * (m + WIN_EXTRA_ROWS * w) + 6 * (m + LIN_EXTRA_ROWS * w);
+    }
+
+    fn carve(buf: []f32, width: u32) StripBuffers {
+        const m = maxStripFloats(width);
+        const w: usize = width;
+        var rest = buf;
+        var out: StripBuffers = undefined;
+        out.prod = take(&rest, m + 2 * RADIUS * w);
+        for (&out.blurred) |*b| b.* = take(&rest, m);
+        for (&out.win) |*img| for (img) |*plane| {
+            plane.* = take(&rest, m + WIN_EXTRA_ROWS * w);
+        };
+        for (&out.lin) |*img| for (img) |*plane| {
+            plane.* = take(&rest, m + LIN_EXTRA_ROWS * w);
+        };
+        return out;
+    }
+
+    fn take(rest: *[]f32, n: usize) []f32 {
+        const out = rest.*[0..n];
+        rest.* = rest.*[n..];
+        return out;
+    }
+};
 
 pub const Workspace = struct {
     allocator: std.mem.Allocator,
     width: u32,
     height: u32,
-    stride: u32,
-    plane_size: usize,
-    planes: []f16,
-    temp: []f32,
+    /// linear RGB of both images from scale 1 down: six half-size planes
+    pyramid: []f32,
+    strip: []f32,
     scratch: []f32,
+    /// two full-size planes, allocated the first time an error map is requested
+    err: []f32,
 
     pub fn init(allocator: std.mem.Allocator, width: u32, height: u32) !Workspace {
         var ws: Workspace = .{
             .allocator = allocator,
             .width = 0,
             .height = 0,
-            .stride = 0,
-            .plane_size = 0,
-            .planes = &[_]f16{},
-            .temp = &[_]f32{},
+            .pyramid = &[_]f32{},
+            .strip = &[_]f32{},
             .scratch = &[_]f32{},
+            .err = &[_]f32{},
         };
         try ws.ensureCapacity(width, height);
         return ws;
     }
 
     pub fn deinit(self: *Workspace) void {
-        if (self.planes.len > 0) self.allocator.free(self.planes);
-        if (self.temp.len > 0) self.allocator.free(self.temp);
-        if (self.scratch.len > 0) self.allocator.free(self.scratch);
+        self.free();
         self.* = undefined;
     }
 
+    fn free(self: *Workspace) void {
+        inline for (.{ "pyramid", "strip", "scratch", "err" }) |name| {
+            if (@field(self, name).len > 0) self.allocator.free(@field(self, name));
+            @field(self, name) = &[_]f32{};
+        }
+        self.width = 0;
+        self.height = 0;
+    }
+
+    fn pyramidPlaneLen(width: u32, height: u32) usize {
+        return @as(usize, (width + 1) / 2) * @as(usize, (height + 1) / 2);
+    }
+
     pub fn ensureCapacity(self: *Workspace, width: u32, height: u32) !void {
-        if (self.width == width and self.height == height and self.planes.len > 0) return;
+        if (self.width == width and self.height == height and self.strip.len > 0) return;
+        self.free();
+        errdefer self.free();
 
-        if (self.planes.len > 0) self.allocator.free(self.planes);
-        if (self.temp.len > 0) self.allocator.free(self.temp);
-        if (self.scratch.len > 0) self.allocator.free(self.scratch);
-
-        const pixels = @as(usize, width) * @as(usize, height);
-        const total_floats: usize = pixels * 3 * 2;
-        const plane_alloc = try self.allocator.alignedAlloc(f16, .of(f16), total_floats);
-
-        const wh: usize = @as(usize, width) * @as(usize, height);
-        const temp_alloc = try self.allocator.alignedAlloc(f32, .of(f32), wh * 20);
-        const scratch_alloc = try self.allocator.alignedAlloc(f32, .of(f32), width);
+        self.pyramid = try self.allocator.alignedAlloc(f32, .of(f32), 6 * pyramidPlaneLen(width, height));
+        self.strip = try self.allocator.alignedAlloc(f32, .of(f32), StripBuffers.floats(width));
+        self.scratch = try self.allocator.alignedAlloc(f32, .of(f32), width);
 
         self.width = width;
         self.height = height;
-        self.stride = width;
-        self.plane_size = pixels;
-        self.planes = plane_alloc;
-        self.temp = temp_alloc;
-        self.scratch = scratch_alloc;
+    }
+
+    fn ensureErrorPlanes(self: *Workspace) !void {
+        if (self.err.len > 0) return;
+        self.err = try self.allocator.alignedAlloc(f32, .of(f32), 2 * @as(usize, self.width) * self.height);
     }
 };
 
@@ -92,41 +158,9 @@ pub fn computeSsimu2WithWorkspace(
     std.debug.assert(distorted.len >= expected_len);
 
     try workspace.ensureCapacity(width, height);
+    if (error_map != null) try workspace.ensureErrorPlanes();
 
-    var ref_planes: [3][]f16 = undefined;
-    var dist_planes: [3][]f16 = undefined;
-    {
-        var off: usize = 0;
-        inline for (0..3) |i| {
-            ref_planes[i] = workspace.planes[off .. off + workspace.plane_size];
-            off += workspace.plane_size;
-        }
-        inline for (0..3) |i| {
-            dist_planes[i] = workspace.planes[off .. off + workspace.plane_size];
-            off += workspace.plane_size;
-        }
-    }
-
-    scl.sRGBInterleavedToPlanarLinear(reference, ref_planes, width, height, channels);
-    scl.sRGBInterleavedToPlanarLinear(distorted, dist_planes, width, height, channels);
-
-    const ref_const: [3][]const f16 = .{
-        ref_planes[0], ref_planes[1], ref_planes[2],
-    };
-    const dist_const: [3][]const f16 = .{
-        dist_planes[0], dist_planes[1], dist_planes[2],
-    };
-
-    return processWithScratch(
-        ref_const,
-        dist_const,
-        workspace.stride,
-        width,
-        height,
-        error_map,
-        workspace.temp,
-        workspace.scratch,
-    );
+    return process(workspace, reference, distorted, width, height, channels, error_map);
 }
 
 pub fn computeSsimu2(
@@ -141,6 +175,47 @@ pub fn computeSsimu2(
     var workspace = try Workspace.init(allocator, width, height);
     defer workspace.deinit();
     return computeSsimu2WithWorkspace(&workspace, reference, distorted, width, height, channels, error_map);
+}
+
+/// Images smaller than this are scored on one thread: starting a thread costs more than it saves.
+const PARALLEL_MIN_PIXELS = 256 * 256;
+
+/// Same result as `computeSsimu2`, using two threads: scale 0 is scored on the
+/// calling thread and scales 1-5 on a second one. No error map.
+pub fn computeSsimu2Parallel(
+    allocator: std.mem.Allocator,
+    reference: []const u8,
+    distorted: []const u8,
+    width: u32,
+    height: u32,
+    channels: u32,
+) Ssimu2Error!f64 {
+    const pixels = @as(usize, width) * @as(usize, height);
+    if (pixels < PARALLEL_MIN_PIXELS)
+        return computeSsimu2(allocator, reference, distorted, width, height, channels, null);
+    if (channels != 3 and channels != 4) return Ssimu2Error.InvalidChannelCount;
+    std.debug.assert(reference.len >= pixels * channels);
+    std.debug.assert(distorted.len >= pixels * channels);
+
+    var ws0 = try Workspace.init(allocator, width, height);
+    defer ws0.deinit();
+    var ws1 = try Workspace.init(allocator, width, height);
+    defer ws1.deinit();
+
+    var plane_avg_ssim: [6][6]f64 = std.mem.zeroes([6][6]f64);
+    var plane_avg_edge: [6][12]f64 = std.mem.zeroes([6][12]f64);
+
+    const lower_scales = std.Thread.spawn(.{}, processScales, .{
+        &ws1, reference, distorted, width, height, channels, 1, 6, false, &plane_avg_ssim, &plane_avg_edge,
+    }) catch {
+        // no thread available: do everything here
+        processScales(&ws0, reference, distorted, width, height, channels, 0, 6, false, &plane_avg_ssim, &plane_avg_edge);
+        return score(plane_avg_ssim, plane_avg_edge);
+    };
+    processScales(&ws0, reference, distorted, width, height, channels, 0, 1, false, &plane_avg_ssim, &plane_avg_edge);
+    lower_scales.join();
+
+    return score(plane_avg_ssim, plane_avg_edge);
 }
 
 inline fn loadF32x8(src: []const f32, index: usize) F32x8 {
@@ -169,104 +244,135 @@ inline fn multiply(src1: []const f32, src2: []const f32, dst: []f32, stride: u32
     }
 }
 
-fn blurH(srcp: []const f32, dstp: []f32, kernel: [K_SIZE]f32, w: i32) void {
+const KERNEL = [K_SIZE]f32{
+    0.0076144188642501831054687500,
+    0.0360749699175357818603515625,
+    0.1095860823988914489746093750,
+    0.2134445458650588989257812500,
+    0.2665599882602691650390625000,
+    0.2134445458650588989257812500,
+    0.1095860823988914489746093750,
+    0.0360749699175357818603515625,
+    0.0076144188642501831054687500,
+};
+
+/// One output sample of the 9-tap blur, for f32 or a vector of f32.
+/// The kernel is symmetric, so mirrored taps are added first and share a
+/// multiply: 5 fused multiply-adds instead of 9 multiplies and 8 adds.
+inline fn convolve(comptime T: type, taps: [K_SIZE]T) T {
+    const coeff = struct {
+        inline fn of(comptime k: usize) T {
+            return if (@typeInfo(T) == .vector) @splat(KERNEL[k]) else KERNEL[k];
+        }
+    }.of;
+    comptime for (0..RADIUS) |k| std.debug.assert(KERNEL[k] == KERNEL[K_SIZE - 1 - k]);
+
+    var acc: T = coeff(RADIUS) * taps[RADIUS];
+    inline for (0..RADIUS) |k|
+        acc = @mulAdd(T, coeff(k), taps[k] + taps[K_SIZE - 1 - k], acc);
+    return acc;
+}
+
+fn blurH(srcp: []const f32, dstp: []f32, w: i32) void {
+    // left edge, and the right edge below: taps past the border are mirrored
     var j: i32 = 0;
-    while (j < @min(w, RADIUS)) : (j += 1) {
-        const dist_from_right: i32 = w - 1 - j;
-        var sum: f32 = 0.0;
-        var k: i32 = 0;
-        while (k < RADIUS) : (k += 1) {
-            const idx: i32 = if (j < RADIUS - k) @min(RADIUS - k - j, w - 1) else (j - RADIUS + k);
-            sum += kernel[@intCast(k)] * srcp[@intCast(idx)];
-        }
-        k = RADIUS;
-        while (k < K_SIZE) : (k += 1) {
-            const idx: i32 = if (dist_from_right < k - RADIUS) (j - @min(k - RADIUS - dist_from_right, j)) else (j - RADIUS + k);
-            sum += kernel[@intCast(k)] * srcp[@intCast(idx)];
-        }
-        dstp[@intCast(j)] = sum;
-    }
+    while (j < @min(w, RADIUS)) : (j += 1)
+        dstp[@intCast(j)] = convolve(f32, mirroredTaps(srcp, j, w));
 
     const interior_end: usize = @intCast(w - @min(w, RADIUS));
     var ju: usize = RADIUS;
     while (ju + VEC_LEN <= interior_end) : (ju += VEC_LEN) {
-        var sum: F32x8 = @splat(0.0);
-        inline for (0..K_SIZE) |k|
-            sum += @as(F32x8, @splat(kernel[k])) * loadF32x8(srcp, ju + k - RADIUS);
-        storeF32x8(dstp, ju, sum);
+        var taps: [K_SIZE]F32x8 = undefined;
+        inline for (0..K_SIZE) |k| taps[k] = loadF32x8(srcp, ju + k - RADIUS);
+        storeF32x8(dstp, ju, convolve(F32x8, taps));
     }
 
     j = @intCast(ju);
     while (j < w - @min(w, RADIUS)) : (j += 1) {
-        var sum: f32 = 0.0;
-        var k: i32 = 0;
-        while (k < K_SIZE) : (k += 1) {
-            sum += kernel[@intCast(k)] * srcp[@intCast(j - RADIUS + k)];
-        }
-        dstp[@intCast(j)] = sum;
+        const first: usize = @intCast(j - RADIUS);
+        var taps: [K_SIZE]f32 = undefined;
+        inline for (0..K_SIZE) |k| taps[k] = srcp[first + k];
+        dstp[@intCast(j)] = convolve(f32, taps);
     }
 
     j = @max(RADIUS, w - @min(w, RADIUS));
-    while (j < w) : (j += 1) {
-        const dist_from_right: i32 = w - 1 - j;
-        var sum: f32 = 0.0;
-        var k: i32 = 0;
-        while (k < RADIUS) : (k += 1) {
-            const idx: i32 = if (j < RADIUS - k) @min(RADIUS - k - j, w - 1) else (j - RADIUS + k);
-            sum += kernel[@intCast(k)] * srcp[@intCast(idx)];
-        }
-        k = RADIUS;
-        while (k < K_SIZE) : (k += 1) {
-            const idx: i32 = if (dist_from_right < k - RADIUS) (j - @min(k - RADIUS - dist_from_right, j)) else (j - RADIUS + k);
-            sum += kernel[@intCast(k)] * srcp[@intCast(idx)];
-        }
-        dstp[@intCast(j)] = sum;
-    }
+    while (j < w) : (j += 1)
+        dstp[@intCast(j)] = convolve(f32, mirroredTaps(srcp, j, w));
 }
 
-inline fn blurV(src: anytype, dstp: []f32, kernel: [K_SIZE]f32, w: u32) void {
+inline fn mirroredTaps(srcp: []const f32, j: i32, w: i32) [K_SIZE]f32 {
+    const dist_from_right: i32 = w - 1 - j;
+    var taps: [K_SIZE]f32 = undefined;
+    inline for (0..K_SIZE) |ku| {
+        const k: i32 = ku;
+        const idx: i32 = if (k < RADIUS)
+            (if (j < RADIUS - k) @min(RADIUS - k - j, w - 1) else (j - RADIUS + k))
+        else
+            (if (dist_from_right < k - RADIUS) (j - @min(k - RADIUS - dist_from_right, j)) else (j - RADIUS + k));
+        taps[ku] = srcp[@intCast(idx)];
+    }
+    return taps;
+}
+
+inline fn blurV(src: [K_SIZE][]const f32, dstp: []f32, w: u32) void {
     var j: usize = 0;
     while (j + VEC_LEN <= w) : (j += VEC_LEN) {
-        var accum: F32x8 = @splat(0.0);
-        inline for (0..K_SIZE) |k|
-            accum += @as(F32x8, @splat(kernel[k])) * loadF32x8(src[k], j);
-        storeF32x8(dstp, j, accum);
+        var taps: [K_SIZE]F32x8 = undefined;
+        inline for (0..K_SIZE) |k| taps[k] = loadF32x8(src[k], j);
+        storeF32x8(dstp, j, convolve(F32x8, taps));
     }
     while (j < w) : (j += 1) {
-        var accum: f32 = 0.0;
-        var k: u32 = 0;
-        while (k < K_SIZE) : (k += 1) {
-            accum += kernel[k] * @as(f32, @floatCast(src[k][j]));
-        }
-        dstp[j] = accum;
+        var taps: [K_SIZE]f32 = undefined;
+        inline for (0..K_SIZE) |k| taps[k] = src[k][j];
+        dstp[j] = convolve(f32, taps);
     }
 }
 
-inline fn blur(src: []const f32, dst: []f32, stride: u32, w: u32, h: u32, tmp_row: []f32) void {
-    const kernel = [K_SIZE]f32{
-        0.0076144188642501831054687500,
-        0.0360749699175357818603515625,
-        0.1095860823988914489746093750,
-        0.2134445458650588989257812500,
-        0.2665599882602691650390625000,
-        0.2134445458650588989257812500,
-        0.1095860823988914489746093750,
-        0.0360749699175357818603515625,
-        0.0076144188642501831054687500,
-    };
-    var i: i32 = 0;
+test convolve {
+    // a flat signal stays flat, and the vector and scalar paths agree
+    const flat: [K_SIZE]f32 = @splat(0.75);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.75), convolve(f32, flat), 1e-6);
+    var taps: [K_SIZE]f32 = undefined;
+    var vtaps: [K_SIZE]F32x8 = undefined;
+    for (&taps, &vtaps, 0..) |*t, *v, k| {
+        t.* = @floatFromInt(k * k + 1);
+        v.* = @splat(t.*);
+    }
+    const lanes: [VEC_LEN]f32 = convolve(F32x8, vtaps);
+    try std.testing.expectEqual(convolve(f32, taps), lanes[0]);
+}
+
+/// Where the rows of one plane live: contiguous from image row `row0`, or in a
+/// ring of `ring_rows` rows where image row r sits in slot `r % ring_rows`.
+const RowSource = struct {
+    data: []const f32,
+    stride: u32,
+    row0: u32 = 0,
+    ring_rows: u32 = 0,
+
+    inline fn row(self: RowSource, r: u32) []const f32 {
+        const index = if (self.ring_rows != 0) r % self.ring_rows else r - self.row0;
+        return self.data[@as(usize, index) * self.stride ..];
+    }
+};
+
+/// Blurs output rows y0..y1 of an image that is `h` rows tall.
+/// `src` must hold rows y0-RADIUS..y1+RADIUS (clipped to the image).
+/// `dst` receives the rows starting at index 0.
+inline fn blurRows(src: RowSource, dst: []f32, stride: u32, w: u32, h: u32, y0: u32, y1: u32, tmp_row: []f32) void {
+    var i: i32 = @bitCast(y0);
     const ih: i32 = @bitCast(h);
-    while (i < ih) : (i += 1) {
+    while (i < @as(i32, @bitCast(y1))) : (i += 1) {
         const ui: u32 = @bitCast(i);
         var srcp_rows: [K_SIZE][]const f32 = undefined;
-        const dstp_row: []f32 = dst[(ui * stride)..];
+        const dstp_row: []f32 = dst[((ui - y0) * stride)..];
         const dist_from_bottom: i32 = ih - 1 - i;
 
         var k: i32 = 0;
         while (k < RADIUS) : (k += 1) {
             const row: i32 = if (i < RADIUS - k) (@min(RADIUS - k - i, ih - 1)) else (i - RADIUS + k);
             const urow: u32 = @bitCast(row);
-            srcp_rows[@intCast(k)] = src[(urow * stride)..];
+            srcp_rows[@intCast(k)] = src.row(urow);
         }
         k = RADIUS;
         while (k < K_SIZE) : (k += 1) {
@@ -275,11 +381,11 @@ inline fn blur(src: []const f32, dst: []f32, stride: u32, w: u32, h: u32, tmp_ro
             else
                 (i - RADIUS + k);
             const urow: u32 = @bitCast(row);
-            srcp_rows[@intCast(k)] = src[(urow * stride)..];
+            srcp_rows[@intCast(k)] = src.row(urow);
         }
 
-        blurV(srcp_rows, tmp_row, kernel, w);
-        blurH(tmp_row, dstp_row, kernel, @intCast(w));
+        blurV(srcp_rows, tmp_row, w);
+        blurH(tmp_row, dstp_row, @intCast(w));
     }
 }
 
@@ -439,73 +545,68 @@ const OPSIN_ABSORBANCE_MATRIX = [_]f32{
 const OPSIN_ABSORBANCE_BIAS: f32 = K_D0;
 const ABSORBANCE_BIAS: f32 = -K_D1;
 
-inline fn cbrtVec(x: f32) f32 {
-    return std.math.lossyCast(f32, math.cbrt(x));
+/// Cube root in f32, within 1 ulp of std.math.cbrt: the same bit-trick seed,
+/// then one Halley and one Newton step.
+/// Only valid for positive normal inputs: xybVec always passes at least OPSIN_ABSORBANCE_BIAS.
+inline fn cbrtVec(x: F32x8) F32x8 {
+    const bits: U32x8 = @bitCast(x);
+    var t: F32x8 = @bitCast(bits / @as(U32x8, @splat(3)) + @as(U32x8, @splat(709958130)));
+    const r = t * t * t;
+    t = t * (x + x + r) / (x + r + r);
+    const t2 = t * t;
+    return t - (t2 * t - x) / (splat(3.0) * t2);
 }
 
-inline fn opsinAbsorbance(rgb: [3]f32) [3]f32 {
-    var out: [3]f32 = undefined;
-    const r = rgb[0];
-    const g = rgb[1];
-    const b = rgb[2];
-    out[0] = @mulAdd(f32, OPSIN_ABSORBANCE_MATRIX[0], r, @mulAdd(f32, OPSIN_ABSORBANCE_MATRIX[1], g, @mulAdd(f32, OPSIN_ABSORBANCE_MATRIX[2], b, OPSIN_ABSORBANCE_BIAS)));
-    out[1] = @mulAdd(f32, OPSIN_ABSORBANCE_MATRIX[3], r, @mulAdd(f32, OPSIN_ABSORBANCE_MATRIX[4], g, @mulAdd(f32, OPSIN_ABSORBANCE_MATRIX[5], b, OPSIN_ABSORBANCE_BIAS)));
-    out[2] = @mulAdd(f32, OPSIN_ABSORBANCE_MATRIX[6], r, @mulAdd(f32, OPSIN_ABSORBANCE_MATRIX[7], g, @mulAdd(f32, OPSIN_ABSORBANCE_MATRIX[8], b, OPSIN_ABSORBANCE_BIAS)));
-    return out;
-}
-
-inline fn mixedToXYB(mixed: [3]f32) [3]f32 {
-    return .{
-        V05 * (mixed[0] - mixed[1]),
-        V05 * (mixed[0] + mixed[1]),
-        mixed[2],
-    };
-}
-
-inline fn linearRGBtoXYB(input: [3]f32) [3]f32 {
-    var mixed = opsinAbsorbance(input);
-    var i: u32 = 0;
-    while (i < 3) : (i += 1) {
-        if (mixed[i] < V00) mixed[i] = V00;
-        mixed[i] = cbrtVec(mixed[i]) + ABSORBANCE_BIAS;
+test cbrtVec {
+    var x: f32 = OPSIN_ABSORBANCE_BIAS;
+    while (x < 1.01) : (x += 0.000137) {
+        const got: [VEC_LEN]f32 = cbrtVec(@splat(x));
+        const want_bits: i64 = @as(u32, @bitCast(math.cbrt(x)));
+        const got_bits: i64 = @as(u32, @bitCast(got[0]));
+        try std.testing.expect(@abs(want_bits - got_bits) <= 1);
     }
-    return mixedToXYB(mixed);
 }
 
-inline fn makePositiveXYB(xyb_in: *[3]f32) void {
-    // Safely dereference the pointer into a local array, mutate, then write back.
-    var arr = xyb_in.*;
-    arr[2] = (arr[2] - arr[1]) + V055;
-    arr[0] = arr[0] * V140 + V042;
-    arr[1] = arr[1] + V001;
-    xyb_in.* = arr;
+inline fn splat(v: f32) F32x8 {
+    return @splat(v);
 }
 
-inline fn xyb(src: [3][]const f32, dst: [3][]f32, idx: usize) void {
-    const rgb = [3]f32{
-        src[0][idx],
-        src[1][idx],
-        src[2][idx],
-    };
-    var out = linearRGBtoXYB(rgb);
-    makePositiveXYB(&out);
+/// Linear RGB to the positive XYB that the metric works in.
+inline fn xybVec(rgb: [3]F32x8) [3]F32x8 {
+    var mixed: [3]F32x8 = undefined;
     inline for (0..3) |i| {
-        dst[i][idx] = out[i];
+        const m = OPSIN_ABSORBANCE_MATRIX[i * 3 ..][0..3];
+        const absorbed = @mulAdd(F32x8, splat(m[0]), rgb[0], @mulAdd(F32x8, splat(m[1]), rgb[1], @mulAdd(F32x8, splat(m[2]), rgb[2], splat(OPSIN_ABSORBANCE_BIAS))));
+        mixed[i] = cbrtVec(@max(absorbed, splat(V00))) + splat(ABSORBANCE_BIAS);
     }
+    const x = splat(V05) * (mixed[0] - mixed[1]);
+    const y = splat(V05) * (mixed[0] + mixed[1]);
+    return .{
+        x * splat(V140) + splat(V042),
+        y + splat(V001),
+        (mixed[2] - y) + splat(V055),
+    };
 }
 
 inline fn toXYB(srcp: [3][]const f32, dstp: [3][]f32, stride: u32, w: u32, h: u32) void {
-    var src = srcp;
-    var dst = dstp;
-    var y: u32 = 0;
+    var y: usize = 0;
     while (y < h) : (y += 1) {
-        var x: u32 = 0;
-        while (x < w) : (x += 1) {
-            xyb(src, dst, @intCast(x));
+        const row = y * stride;
+        var x: usize = 0;
+        while (x + VEC_LEN <= w) : (x += VEC_LEN) {
+            const out = xybVec(.{ loadF32x8(srcp[0], row + x), loadF32x8(srcp[1], row + x), loadF32x8(srcp[2], row + x) });
+            inline for (0..3) |i| storeF32x8(dstp[i], row + x, out[i]);
         }
-        inline for (0..3) |i| {
-            src[i] = src[i][stride..];
-            dst[i] = dst[i][stride..];
+        if (x < w) {
+            // row tail: pad with black so it goes through the same vector code
+            const n = w - x;
+            var in: [3][VEC_LEN]f32 = @splat(@splat(0.0));
+            inline for (0..3) |i| @memcpy(in[i][0..n], srcp[i][row + x ..][0..n]);
+            const out = xybVec(.{ in[0], in[1], in[2] });
+            inline for (0..3) |i| {
+                const lanes: [VEC_LEN]f32 = out[i];
+                @memcpy(dstp[i][row + x ..][0..n], lanes[0..n]);
+            }
         }
     }
 }
@@ -525,12 +626,11 @@ inline fn ssimMap(
     w: u32,
     h: u32,
     plane: u32,
-    one_per_pixels: f64,
-    plane_avg_ssim: []f64,
+    sums: *[2]f64,
     error_map: ?[]f32,
     scale: u32,
 ) void {
-    var sum1 = [2]f64{ 0.0, 0.0 };
+    var sum1 = sums.*;
     var y: u32 = 0;
     while (y < h) : (y += 1) {
         const row = y * stride;
@@ -583,8 +683,7 @@ inline fn ssimMap(
             }
         }
     }
-    plane_avg_ssim[plane * 2] = one_per_pixels * sum1[0];
-    plane_avg_ssim[plane * 2 + 1] = @sqrt(@sqrt(one_per_pixels * sum1[1]));
+    sums.* = sum1;
 }
 
 inline fn edgeMap(
@@ -596,12 +695,11 @@ inline fn edgeMap(
     w: u32,
     h: u32,
     plane: u32,
-    one_per_pixels: f64,
-    plane_avg_edge: []f64,
+    sums: *[4]f64,
     error_map: ?[]f32,
     scale: u32,
 ) void {
-    var sum2 = [4]f64{ 0.0, 0.0, 0.0, 0.0 };
+    var sum2 = sums.*;
     var y: u32 = 0;
     while (y < h) : (y += 1) {
         const row = y * stride;
@@ -657,10 +755,7 @@ inline fn edgeMap(
             }
         }
     }
-    plane_avg_edge[plane * 4] = one_per_pixels * sum2[0];
-    plane_avg_edge[plane * 4 + 1] = @sqrt(@sqrt(one_per_pixels * sum2[1]));
-    plane_avg_edge[plane * 4 + 2] = one_per_pixels * sum2[2];
-    plane_avg_edge[plane * 4 + 3] = @sqrt(@sqrt(one_per_pixels * sum2[3]));
+    sums.* = sum2;
 }
 
 inline fn score(plane_avg_ssim: [6][6]f64, plane_avg_edge: [6][12]f64) f64 {
@@ -693,191 +788,307 @@ inline fn score(plane_avg_ssim: [6][6]f64, plane_avg_edge: [6][12]f64) f64 {
     return ssim_accum;
 }
 
-inline fn downscale(src: [3][]f32, dst: [3][]f32, src_stride: u32, in_w: u32, in_h: u32) void {
-    const fscale: f32 = 2.0;
-    const uscale: u32 = 2;
-    const out_w = @divTrunc((in_w + uscale - 1), uscale);
-    const out_h = @divTrunc((in_h + uscale - 1), uscale);
-    const dst_stride = @divTrunc((src_stride + uscale - 1), uscale);
-    const normalize: f32 = 1.0 / (fscale * fscale);
+/// Splits 16 consecutive samples into the 8 even-indexed and the 8 odd-indexed ones.
+inline fn deinterleave(lo: F32x8, hi: F32x8) [2]F32x8 {
+    const even = [VEC_LEN]i32{ 0, 2, 4, 6, ~@as(i32, 0), ~@as(i32, 2), ~@as(i32, 4), ~@as(i32, 6) };
+    const odd = [VEC_LEN]i32{ 1, 3, 5, 7, ~@as(i32, 1), ~@as(i32, 3), ~@as(i32, 5), ~@as(i32, 7) };
+    return .{ @shuffle(f32, lo, hi, even), @shuffle(f32, lo, hi, odd) };
+}
 
-    var plane: u32 = 0;
-    while (plane < 3) : (plane += 1) {
+test deinterleave {
+    const lo: F32x8 = .{ 0, 1, 2, 3, 4, 5, 6, 7 };
+    const hi: F32x8 = .{ 8, 9, 10, 11, 12, 13, 14, 15 };
+    const parts = deinterleave(lo, hi);
+    try std.testing.expectEqual([VEC_LEN]f32{ 0, 2, 4, 6, 8, 10, 12, 14 }, @as([VEC_LEN]f32, parts[0]));
+    try std.testing.expectEqual([VEC_LEN]f32{ 1, 3, 5, 7, 9, 11, 13, 15 }, @as([VEC_LEN]f32, parts[1]));
+}
+
+/// Writes output rows oy0..oy1 of the 2x box downscale of an `in_w` x `in_h` image.
+/// `src` starts at image row `src_row0`. `dst` may be the same planes as `src`
+/// when `src_row0` is 0: every output row lands behind the rows it is read from.
+inline fn downscaleRows(src: [3][]const f32, src_row0: u32, src_stride: u32, in_w: u32, in_h: u32, dst: [3][]f32, dst_stride: u32, oy0: u32, oy1: u32) void {
+    const out_w = (in_w + 1) / 2;
+    const normalize: f32 = 0.25;
+
+    for (0..3) |plane| {
         const srcp = src[plane];
-        var dstp = dst[plane];
-        var oy: u32 = 0;
-        while (oy < out_h) : (oy += 1) {
+        var oy = oy0;
+        while (oy < oy1) : (oy += 1) {
+            const dstp = dst[plane][@as(usize, oy) * dst_stride ..];
             var ox: u32 = 0;
+
+            // 8 outputs at a time while all 16 source columns exist; same
+            // addition order as the scalar loop below. Each block is read in
+            // full before it is written, which keeps the in-place case valid.
+            const row0 = srcp[@as(usize, @min(oy * 2, in_h - 1) - src_row0) * src_stride ..];
+            const row1 = srcp[@as(usize, @min(oy * 2 + 1, in_h - 1) - src_row0) * src_stride ..];
+            while (@as(usize, ox) * 2 + 2 * VEC_LEN <= in_w) : (ox += VEC_LEN) {
+                const x: usize = @as(usize, ox) * 2;
+                const top = deinterleave(loadF32x8(row0, x), loadF32x8(row0, x + VEC_LEN));
+                const bottom = deinterleave(loadF32x8(row1, x), loadF32x8(row1, x + VEC_LEN));
+                storeF32x8(dstp, ox, (((top[0] + top[1]) + bottom[0]) + bottom[1]) * splat(normalize));
+            }
+
             while (ox < out_w) : (ox += 1) {
                 var sum: f32 = 0.0;
-                var iy: u32 = 0;
-                while (iy < uscale) : (iy += 1) {
-                    var ix: u32 = 0;
-                    while (ix < uscale) : (ix += 1) {
-                        const x: u32 = @min((ox * uscale + ix), (in_w - 1));
-                        const y: u32 = @min((oy * uscale + iy), (in_h - 1));
+                inline for (0..2) |iy| {
+                    const y: usize = @min(oy * 2 + iy, in_h - 1) - src_row0;
+                    inline for (0..2) |ix| {
+                        const x: usize = @min(ox * 2 + ix, in_w - 1);
                         sum += srcp[y * src_stride + x];
                     }
                 }
                 dstp[ox] = sum * normalize;
             }
-            dstp = dstp[dst_stride..];
         }
     }
 }
 
-fn process(
-    allocator: std.mem.Allocator,
-    srcp1: [3][]const f16,
-    srcp2: [3][]const f16,
-    stride: u32,
-    w: u32,
-    h: u32,
-    error_map: ?[]u32,
-) f64 {
-    const wh: u32 = stride * h;
-    const error_map_count: u32 = if (error_map != null) 2 else 0; // error_accum and error_scale
-    const temp_alloc = allocator.alignedAlloc(f32, .of(f32), wh * (18 + error_map_count)) catch unreachable;
-    defer allocator.free(temp_alloc);
-    const scratch = allocator.alignedAlloc(f32, .of(f32), stride) catch unreachable;
-    defer allocator.free(scratch);
+/// Splits image rows `first..end` into runs that are contiguous in a ring of `ring_rows` rows.
+const RingRuns = struct {
+    row: u32,
+    end: u32,
+    ring_rows: u32,
 
-    return processWithScratch(srcp1, srcp2, stride, w, h, error_map, temp_alloc, scratch);
+    const Run = struct { row: u32, slot: u32, len: u32 };
+
+    inline fn next(self: *RingRuns) ?Run {
+        if (self.row >= self.end) return null;
+        const slot = self.row % self.ring_rows;
+        const run: Run = .{ .row = self.row, .slot = slot, .len = @min(self.end - self.row, self.ring_rows - slot) };
+        self.row += run.len;
+        return run;
+    }
+};
+
+inline fn ringRuns(first: u32, end: u32, ring_rows: u32) RingRuns {
+    return .{ .row = first, .end = end, .ring_rows = ring_rows };
 }
 
-fn processWithScratch(
-    srcp1: [3][]const f16,
-    srcp2: [3][]const f16,
-    stride: u32,
+test RingRuns {
+    var runs = ringRuns(6, 13, 5);
+    try std.testing.expectEqual(RingRuns.Run{ .row = 6, .slot = 1, .len = 4 }, runs.next().?);
+    try std.testing.expectEqual(RingRuns.Run{ .row = 10, .slot = 0, .len = 3 }, runs.next().?);
+    try std.testing.expectEqual(null, runs.next());
+}
+
+inline fn rowsFrom(comptime T: type, planes: [3]T, offset: usize) [3]T {
+    return .{ planes[0][offset..], planes[1][offset..], planes[2][offset..] };
+}
+
+/// Scores `distorted` against `reference` (interleaved 8-bit sRGB).
+///
+/// Each scale is walked top to bottom in strips of rows. For every strip the
+/// rows it needs are produced on demand: linear RGB (from the bytes at scale 0,
+/// from the pyramid below that), then XYB into a ring of recent rows, then the
+/// next scale's rows by downscaling. Products, blurs and the maps live in
+/// strip-sized buffers. Nothing full-size is touched at scale 0, which keeps
+/// the work in cache and lets threads scale.
+///
+/// Only scales `first_scale..end_scale` are scored; their averages are written
+/// to the matching rows of `plane_avg_ssim` and `plane_avg_edge`. Scales are
+/// independent once their input rows exist, so two calls with disjoint ranges
+/// can run on two threads, each with its own workspace. `first_scale` must be
+/// 0 or 1. The error map needs every scale: `with_error_map` requires 0..6.
+fn processScales(
+    ws: *Workspace,
+    reference: []const u8,
+    distorted: []const u8,
     w: u32,
     h: u32,
-    error_map: ?[]u32,
-    temp: []f32,
-    scratch: []f32,
-) f64 {
-    const wh: u32 = stride * h;
-    const error_map_count: u32 = if (error_map != null) 2 else 0; // error_accum and error_scale
-    const required: usize = @as(usize, wh) * @as(usize, 18 + error_map_count);
-    std.debug.assert(temp.len >= required);
-    std.debug.assert(scratch.len >= stride);
-    var temp_use = temp[0..required];
+    channels: u32,
+    first_scale: u32,
+    end_scale: u32,
+    with_error_map: bool,
+    plane_avg_ssim: *[6][6]f64,
+    plane_avg_edge: *[6][12]f64,
+) void {
+    std.debug.assert(first_scale <= 1 and first_scale < end_scale and end_scale <= 6);
+    std.debug.assert(!with_error_map or (first_scale == 0 and end_scale == 6));
+    const stride = w;
+    const wh: usize = @as(usize, stride) * h;
+    const scratch = ws.scratch;
+    const bufs = StripBuffers.carve(ws.strip, w);
+    const inputs = [2][]const u8{ reference, distorted };
 
-    var temp6x3: [6][3][]f32 = undefined;
-    var x: u32 = 0;
-    for (0..6) |i| {
-        for (0..3) |ii| {
-            temp6x3[i][ii] = temp_use[x..(x + wh)];
-            x += wh;
-        }
+    const pyr_len = Workspace.pyramidPlaneLen(w, h);
+    var pyr: [2][3][]f32 = undefined;
+    for (0..2) |img| {
+        for (0..3) |p| pyr[img][p] = ws.pyramid[(img * 3 + p) * pyr_len ..][0..pyr_len];
     }
 
     var error_accum: []f32 = undefined;
     var error_scale: []f32 = undefined;
-    if (error_map != null) {
-        error_accum = temp_use[x..(x + wh)];
-        x += wh;
-        error_scale = temp_use[x..(x + wh)];
-        x += wh;
-        @memset(error_scale, 0.0);
+    if (with_error_map) {
+        error_accum = ws.err[0..wh];
+        error_scale = ws.err[wh..][0..wh];
     }
 
-    const srcp1b = temp6x3[0];
-    const srcp2b = temp6x3[1];
-    const tmpp1 = temp6x3[2];
-    const tmpp2 = temp6x3[3];
-
-    const tmpp3 = temp6x3[4][0];
-    const tmpps11 = temp6x3[4][1];
-    const tmpps22 = temp6x3[4][2];
-    const tmpps12 = temp6x3[5][0];
-    const tmppmu1 = temp6x3[5][1];
-
-    inline for (0..3) |i| {
-        for (srcp1[i], 0..) |v, j|
-            srcp1b[i][j] = @floatCast(v);
-        for (srcp2[i], 0..) |v, j|
-            srcp2b[i][j] = @floatCast(v);
+    if (first_scale == 1) {
+        // scale 0 is scored elsewhere: build scale 1 straight from the bytes
+        const rows_per_pass = @max(2, stripRows(stride, h) & ~@as(u32, 1));
+        var row: u32 = 0;
+        while (row < h) : (row += rows_per_pass) {
+            const end = @min(h, row + rows_per_pass);
+            for (0..2) |img| {
+                const byte_off = @as(usize, row) * w * channels;
+                scl.sRGBInterleavedToPlanarLinear(inputs[img][byte_off..], bufs.lin[img], w, end - row, channels);
+                downscaleRows(bufs.lin[img], row, stride, w, h, pyr[img], @divTrunc((stride + 1), 2), row / 2, (end + 1) / 2);
+            }
+        }
     }
 
-    var plane_avg_ssim: [6][6]f64 = std.mem.zeroes([6][6]f64);
-    var plane_avg_edge: [6][12]f64 = std.mem.zeroes([6][12]f64);
     var stride2 = stride;
     var w2 = w;
     var h2 = h;
 
     var scale: u32 = 0;
-    while (scale < 6) : (scale += 1) {
+    while (scale < end_scale) : (scale += 1) {
         if (scale > 0) {
-            downscale(srcp1b, srcp1b, stride2, w2, h2);
-            downscale(srcp2b, srcp2b, stride2, w2, h2);
+            // these rows were produced while the previous scale was processed
             stride2 = @divTrunc((stride2 + 1), 2);
             w2 = @divTrunc((w2 + 1), 2);
             h2 = @divTrunc((h2 + 1), 2);
         }
+        if (scale < first_scale) continue;
+        const next_stride = @divTrunc((stride2 + 1), 2);
 
-        if (error_map != null) {
+        if (with_error_map) {
             const current_wh = stride2 * h2;
             @memset(error_scale[0..current_wh], 0.0);
         }
 
-        const one_per_pixels: f64 = 1.0 / @as(f64, @floatFromInt(w2 * h2));
-        toXYB(srcp1b, tmpp1, stride2, w2, h2);
-        toXYB(srcp2b, tmpp2, stride2, w2, h2);
+        const strip_rows = stripRows(stride2, h2);
+        const strip_len: usize = @as(usize, strip_rows) * stride2;
+        const tmpp3 = bufs.prod[0 .. strip_len + 2 * RADIUS * @as(usize, stride2)];
+        const tmpps11 = bufs.blurred[0][0..strip_len];
+        const tmpps22 = bufs.blurred[1][0..strip_len];
+        const tmpps12 = bufs.blurred[2][0..strip_len];
+        const tmppmu1 = bufs.blurred[3][0..strip_len];
+        const tmppmu2 = bufs.blurred[4][0..strip_len];
 
-        for (0..3) |plane| {
-            const ssim_on = activeWeight(@intCast(plane), @intCast(scale), 0);
-            const edge_on = activeWeight(@intCast(plane), @intCast(scale), 1) or
-                activeWeight(@intCast(plane), @intCast(scale), 2);
+        // sums run over the whole plane, in row order, across strips
+        var ssim_sums: [3][2]f64 = std.mem.zeroes([3][2]f64);
+        var edge_sums: [3][4]f64 = std.mem.zeroes([3][4]f64);
 
-            if (ssim_on) {
-                multiply(tmpp1[plane], tmpp1[plane], tmpp3, stride2, w2, h2);
-                blur(tmpp3, tmpps11, stride2, w2, h2, scratch);
-                multiply(tmpp2[plane], tmpp2[plane], tmpp3, stride2, w2, h2);
-                blur(tmpp3, tmpps22, stride2, w2, h2, scratch);
-                multiply(tmpp1[plane], tmpp2[plane], tmpp3, stride2, w2, h2);
-                blur(tmpp3, tmpps12, stride2, w2, h2, scratch);
+        // XYB rows live in a ring: image row r is in slot r % ring_rows.
+        // Rows 0..xyb_rows have been produced; a strip needs at most ring_rows of them.
+        const ring_rows = strip_rows + WIN_EXTRA_ROWS;
+        var xyb_rows: u32 = 0;
+
+        var y0: u32 = 0;
+        while (y0 < h2) : (y0 += strip_rows) {
+            const y1 = @min(h2, y0 + strip_rows);
+            // rows the blur reads for this strip
+            const halo0 = y0 -| RADIUS;
+            const halo1 = @min(h2, y1 + RADIUS);
+
+            // produce rows up to the lower halo, rounded up to an even row so the
+            // downscale always has both of its source rows
+            const ready = if (halo1 == h2) h2 else @min(h2, (halo1 + 1) & ~@as(u32, 1));
+            if (ready > xyb_rows) {
+                for (0..2) |img| {
+                    var lin: [3][]const f32 = undefined;
+                    var lin_row0: u32 = 0;
+                    if (scale == 0) {
+                        const byte_off = @as(usize, xyb_rows) * w * channels;
+                        scl.sRGBInterleavedToPlanarLinear(inputs[img][byte_off..], bufs.lin[img], w, ready - xyb_rows, channels);
+                        lin = bufs.lin[img];
+                        lin_row0 = xyb_rows;
+                    } else {
+                        lin = pyr[img];
+                    }
+                    var runs = ringRuns(xyb_rows, ready, ring_rows);
+                    while (runs.next()) |run| {
+                        const lin_off: usize = @as(usize, run.row - lin_row0) * stride2;
+                        const ring_off: usize = @as(usize, run.slot) * stride2;
+                        toXYB(rowsFrom([]const f32, lin, lin_off), rowsFrom([]f32, bufs.win[img], ring_off), stride2, w2, run.len);
+                    }
+                    // at scale 0 this fills the pyramid; below that it shrinks it in place
+                    if (scale + 1 < end_scale)
+                        downscaleRows(lin, lin_row0, stride2, w2, h2, pyr[img], next_stride, xyb_rows / 2, (ready + 1) / 2);
+                }
+                xyb_rows = ready;
             }
 
-            if (ssim_on or edge_on) {
-                blur(tmpp1[plane], tmppmu1, stride2, w2, h2, scratch);
-                blur(tmpp2[plane], tmpp3, stride2, w2, h2, scratch);
+            const prod: RowSource = .{ .data = tmpp3, .stride = stride2, .row0 = halo0 };
+
+            for (0..3) |plane| {
+                const ssim_on = activeWeight(@intCast(plane), @intCast(scale), 0);
+                const edge_on = activeWeight(@intCast(plane), @intCast(scale), 1) or
+                    activeWeight(@intCast(plane), @intCast(scale), 2);
+                const im1 = bufs.win[0][plane];
+                const im2 = bufs.win[1][plane];
+                const ring1: RowSource = .{ .data = im1, .stride = stride2, .ring_rows = ring_rows };
+                const ring2: RowSource = .{ .data = im2, .stride = stride2, .ring_rows = ring_rows };
+
+                if (ssim_on) {
+                    inline for (.{ .{ im1, im1, tmpps11 }, .{ im2, im2, tmpps22 }, .{ im1, im2, tmpps12 } }) |job| {
+                        var runs = ringRuns(halo0, halo1, ring_rows);
+                        while (runs.next()) |run| {
+                            const ring_off: usize = @as(usize, run.slot) * stride2;
+                            const prod_off: usize = @as(usize, run.row - halo0) * stride2;
+                            multiply(job[0][ring_off..], job[1][ring_off..], tmpp3[prod_off..], stride2, w2, run.len);
+                        }
+                        blurRows(prod, job[2], stride2, w2, h2, y0, y1, scratch);
+                    }
+                }
+
+                if (ssim_on or edge_on) {
+                    blurRows(ring1, tmppmu1, stride2, w2, h2, y0, y1, scratch);
+                    blurRows(ring2, tmppmu2, stride2, w2, h2, y0, y1, scratch);
+                }
+
+                if (ssim_on)
+                    ssimMap(
+                        tmpps11,
+                        tmpps22,
+                        tmpps12,
+                        tmppmu1,
+                        tmppmu2,
+                        stride2,
+                        w2,
+                        y1 - y0,
+                        @intCast(plane),
+                        &ssim_sums[plane],
+                        if (with_error_map) error_scale[@as(usize, y0) * stride2 ..] else null,
+                        scale,
+                    );
+
+                if (edge_on) {
+                    var runs = ringRuns(y0, y1, ring_rows);
+                    while (runs.next()) |run| {
+                        const ring_off: usize = @as(usize, run.slot) * stride2;
+                        const strip_off: usize = @as(usize, run.row - y0) * stride2;
+                        edgeMap(
+                            im1[ring_off..],
+                            im2[ring_off..],
+                            tmppmu1[strip_off..],
+                            tmppmu2[strip_off..],
+                            stride2,
+                            w2,
+                            run.len,
+                            @intCast(plane),
+                            &edge_sums[plane],
+                            if (with_error_map) error_scale[@as(usize, run.row) * stride2 ..] else null,
+                            @intCast(scale),
+                        );
+                    }
+                }
             }
-
-            if (ssim_on)
-                ssimMap(
-                    tmpps11,
-                    tmpps22,
-                    tmpps12,
-                    tmppmu1,
-                    tmpp3,
-                    stride2,
-                    w2,
-                    h2,
-                    @intCast(plane),
-                    one_per_pixels,
-                    &plane_avg_ssim[scale],
-                    if (error_map != null) error_scale else null,
-                    scale,
-                );
-
-            if (edge_on)
-                edgeMap(
-                    tmpp1[plane],
-                    tmpp2[plane],
-                    tmppmu1,
-                    tmpp3,
-                    stride2,
-                    w2,
-                    h2,
-                    @intCast(plane),
-                    one_per_pixels,
-                    &plane_avg_edge[scale],
-                    if (error_map != null) error_scale else null,
-                    @intCast(scale),
-                );
         }
 
-        if (error_map != null) {
+        const one_per_pixels: f64 = 1.0 / @as(f64, @floatFromInt(w2 * h2));
+        for (0..3) |plane| {
+            plane_avg_ssim[scale][plane * 2] = one_per_pixels * ssim_sums[plane][0];
+            plane_avg_ssim[scale][plane * 2 + 1] = @sqrt(@sqrt(one_per_pixels * ssim_sums[plane][1]));
+            inline for (0..2) |n| {
+                plane_avg_edge[scale][plane * 4 + n * 2] = one_per_pixels * edge_sums[plane][n * 2];
+                plane_avg_edge[scale][plane * 4 + n * 2 + 1] = @sqrt(@sqrt(one_per_pixels * edge_sums[plane][n * 2 + 1]));
+            }
+        }
+
+        if (with_error_map) {
             if (scale == 0)
                 @memcpy(error_accum, error_scale)
             else if (scale < 3)
@@ -885,8 +1096,23 @@ fn processWithScratch(
         }
     }
 
+}
+
+fn process(
+    ws: *Workspace,
+    reference: []const u8,
+    distorted: []const u8,
+    w: u32,
+    h: u32,
+    channels: u32,
+    error_map: ?[]u32,
+) f64 {
+    var plane_avg_ssim: [6][6]f64 = std.mem.zeroes([6][6]f64);
+    var plane_avg_edge: [6][12]f64 = std.mem.zeroes([6][12]f64);
+    processScales(ws, reference, distorted, w, h, channels, 0, 6, error_map != null, &plane_avg_ssim, &plane_avg_edge);
+
     if (error_map) |emap|
-        err_map.generateErrorMap(error_accum, emap, stride, w, h);
+        err_map.generateErrorMap(ws.err[0 .. @as(usize, w) * h], emap, w, w, h);
 
     return score(plane_avg_ssim, plane_avg_edge);
 }
