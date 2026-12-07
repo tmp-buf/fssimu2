@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const c = @import("c");
 const imgio = @import("simpleimgio");
 const print = std.debug.print;
@@ -107,6 +108,17 @@ test round16To8 {
     try std.testing.expectEqualSlices(u8, &.{ 0, 0, 1, 220, 255 }, out);
 }
 
+fn round16RgbaToRgb8(allocator: std.mem.Allocator, src: []const u16) ![]u8 {
+    const pixels = src.len / 4;
+    const out = try allocator.alloc(u8, pixels * 3);
+    for (0..pixels) |i| {
+        out[i * 3 + 0] = @intCast((@as(u32, src[i * 4 + 0]) * 255 + 32767) / 65535);
+        out[i * 3 + 1] = @intCast((@as(u32, src[i * 4 + 1]) * 255 + 32767) / 65535);
+        out[i * 3 + 2] = @intCast((@as(u32, src[i * 4 + 2]) * 255 + 32767) / 65535);
+    }
+    return out;
+}
+
 pub fn loadPNG(allocator: std.mem.Allocator, sys_io: std.Io, path: []const u8) !Image {
     const file = try std.Io.Dir.cwd().openFile(sys_io, path, .{});
     defer file.close(sys_io);
@@ -137,20 +149,13 @@ pub fn loadPNG(allocator: std.mem.Allocator, sys_io: std.Io, path: []const u8) !
         return .{
             .width = ihdr.width,
             .height = ihdr.height,
-            .channels = 4,
-            .data = try round16To8(allocator, buf16),
+            .channels = 3,
+            .data = try round16RgbaToRgb8(allocator, buf16),
         };
     }
 
-    // prefer RGB8 (ignore alpha), but if alpha, decode RGBA8 & strip later.
-    const fmt: c_int = switch (ihdr.color_type) {
-        c.SPNG_COLOR_TYPE_TRUECOLOR => c.SPNG_FMT_RGB8,
-        c.SPNG_COLOR_TYPE_TRUECOLOR_ALPHA => c.SPNG_FMT_RGBA8,
-        c.SPNG_COLOR_TYPE_GRAYSCALE => c.SPNG_FMT_RGBA8, // libspng expands to RGBA; we'll drop A later
-        c.SPNG_COLOR_TYPE_GRAYSCALE_ALPHA => c.SPNG_FMT_RGBA8,
-        c.SPNG_COLOR_TYPE_INDEXED => c.SPNG_FMT_RGBA8,
-        else => c.SPNG_FMT_RGBA8,
-    };
+    // libspng supports SPNG_FMT_RGB8 for all color types, avoiding RGBA->RGB stripping later.
+    const fmt: c_int = c.SPNG_FMT_RGB8;
 
     var out_size: usize = 0;
     if (c.spng_decoded_image_size(ctx, fmt, &out_size) != 0) return error.ImageSizeFailed;
@@ -160,15 +165,10 @@ pub fn loadPNG(allocator: std.mem.Allocator, sys_io: std.Io, path: []const u8) !
 
     if (c.spng_decode_image(ctx, out_buf.ptr, out_size, fmt, 0) != 0) return error.DecodeFailed;
 
-    const channels: u8 = switch (fmt) {
-        c.SPNG_FMT_RGB8 => 3,
-        else => 4,
-    };
-
     return .{
         .width = ihdr.width,
         .height = ihdr.height,
-        .channels = channels,
+        .channels = 3,
         .data = out_buf,
     };
 }
@@ -183,11 +183,11 @@ pub fn loadWebP(allocator: std.mem.Allocator, sys_io: std.Io, path: []const u8) 
 
     var width: c_int = 0;
     var height: c_int = 0;
-    const data = c.WebPDecodeRGBA(buf.ptr, buf.len, &width, &height);
+    const data = c.WebPDecodeRGB(buf.ptr, buf.len, &width, &height);
     if (data == null) return error.WebPDecodeFailed;
     defer c.WebPFree(data);
 
-    const out_size = @as(usize, @intCast(width)) * @as(usize, @intCast(height)) * 4;
+    const out_size = @as(usize, @intCast(width)) * @as(usize, @intCast(height)) * 3;
     const out_buf = try allocator.alloc(u8, out_size);
     errdefer allocator.free(out_buf);
     @memcpy(out_buf, @as([*]const u8, @ptrCast(data))[0..out_size]);
@@ -195,7 +195,7 @@ pub fn loadWebP(allocator: std.mem.Allocator, sys_io: std.Io, path: []const u8) 
     return .{
         .width = @intCast(width),
         .height = @intCast(height),
-        .channels = 4,
+        .channels = 3,
         .data = out_buf,
     };
 }
@@ -355,7 +355,108 @@ fn simpleImageToRaster(allocator: std.mem.Allocator, simple_in: imgio.Image) !Im
     };
 }
 
+/// Fast single-allocation loader for 8-bit binary PAM (P7) and PNM (P5/P6) files.
+/// Avoids reading the entire file into a temporary buffer and copying it again.
+/// Returns null if the file uses a non-fast variant (ASCII, 16-bit, bitmap, etc.),
+/// letting the caller fall back to simpleimgio.
+fn tryLoadFastRawPnmOrPam(allocator: std.mem.Allocator, sys_io: std.Io, path: []const u8) !?Image {
+    const file = try std.Io.Dir.cwd().openFile(sys_io, path, .{});
+    defer file.close(sys_io);
+
+    var hdr: [4096]u8 = undefined;
+    const n = try file.readPositionalAll(sys_io, &hdr, 0);
+    if (n < 4 or hdr[0] != 'P') return null;
+
+    var width: usize = 0;
+    var height: usize = 0;
+    var channels: u8 = 0;
+    var data_start: usize = 0;
+
+    if (hdr[1] == '7') {
+        const end_hdr = std.mem.indexOf(u8, hdr[0..n], "ENDHDR\n") orelse
+            std.mem.indexOf(u8, hdr[0..n], "ENDHDR\r\n") orelse return null;
+        data_start = if (std.mem.startsWith(u8, hdr[end_hdr..n], "ENDHDR\r\n"))
+            end_hdr + "ENDHDR\r\n".len
+        else
+            end_hdr + "ENDHDR\n".len;
+
+        var maxval: u32 = 0;
+        var lines = std.mem.tokenizeAny(u8, hdr[0..end_hdr], "\r\n");
+        while (lines.next()) |line_raw| {
+            const line = std.mem.trim(u8, line_raw, " \t");
+            if (line.len == 0 or line[0] == '#') continue;
+            var it = std.mem.tokenizeAny(u8, line, " \t");
+            const key = it.next() orelse continue;
+            const val = it.next() orelse continue;
+            if (std.mem.eql(u8, key, "WIDTH")) {
+                width = std.fmt.parseInt(usize, val, 10) catch return null;
+            } else if (std.mem.eql(u8, key, "HEIGHT")) {
+                height = std.fmt.parseInt(usize, val, 10) catch return null;
+            } else if (std.mem.eql(u8, key, "DEPTH")) {
+                const d = std.fmt.parseInt(usize, val, 10) catch return null;
+                if (d < 1 or d > 4) return null;
+                channels = @intCast(d);
+            } else if (std.mem.eql(u8, key, "MAXVAL")) {
+                maxval = std.fmt.parseInt(u32, val, 10) catch return null;
+            } else if (std.mem.eql(u8, key, "TUPLTYPE")) {
+                if (std.mem.eql(u8, val, "BLACKANDWHITE")) return null;
+            }
+        }
+        if (width == 0 or height == 0 or channels == 0 or maxval != 255) return null;
+    } else if (hdr[1] == '5' or hdr[1] == '6') {
+        channels = if (hdr[1] == '6') 3 else 1;
+        var pos: usize = 2;
+        var tokens: [3]usize = undefined;
+        for (0..3) |ti| {
+            while (pos < n) {
+                const ch = hdr[pos];
+                if (ch == ' ' or ch == '\t' or ch == '\n' or ch == '\r') {
+                    pos += 1;
+                } else if (ch == '#') {
+                    while (pos < n and hdr[pos] != '\n') pos += 1;
+                } else break;
+            }
+            const start = pos;
+            while (pos < n and hdr[pos] != ' ' and hdr[pos] != '\t' and hdr[pos] != '\n' and hdr[pos] != '\r') pos += 1;
+            if (pos == start or pos >= n) return null;
+            tokens[ti] = std.fmt.parseInt(usize, hdr[start..pos], 10) catch return null;
+        }
+        // Single whitespace separator after maxval
+        pos += 1;
+        if (pos > n or tokens[0] == 0 or tokens[1] == 0 or tokens[2] != 255) return null;
+        width = tokens[0];
+        height = tokens[1];
+        data_start = pos;
+    } else {
+        return null;
+    }
+
+    const total = std.math.mul(usize, std.math.mul(usize, width, height) catch return null, channels) catch return null;
+    const file_len = try file.length(sys_io);
+    if (data_start + total > file_len) return null;
+
+    const data = try allocator.alloc(u8, total);
+    errdefer allocator.free(data);
+
+    const in_hdr = @min(total, n - data_start);
+    @memcpy(data[0..in_hdr], hdr[data_start .. data_start + in_hdr]);
+    if (in_hdr < total) {
+        const read_n = try file.readPositionalAll(sys_io, data[in_hdr..], data_start + in_hdr);
+        if (read_n != total - in_hdr) return error.UnexpectedEof;
+    }
+
+    return .{
+        .width = width,
+        .height = height,
+        .channels = channels,
+        .data = data,
+    };
+}
+
 pub fn loadSimpleImage(allocator: std.mem.Allocator, sys_io: std.Io, path: []const u8) !Image {
+    if (!hasExtension(path, ".qoi")) {
+        if (try tryLoadFastRawPnmOrPam(allocator, sys_io, path)) |fast| return fast;
+    }
     const simple = if (hasExtension(path, ".qoi"))
         try imgio.decodeQoiFile(sys_io, allocator, path)
     else if (hasExtension(path, ".pam"))
@@ -365,6 +466,137 @@ pub fn loadSimpleImage(allocator: std.mem.Allocator, sys_io: std.Io, path: []con
 
     return simpleImageToRaster(allocator, simple);
 }
+
+fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
+    if (needle.len == 0) return true;
+    if (needle.len > haystack.len) return false;
+    var i: usize = 0;
+    while (i + needle.len <= haystack.len) : (i += 1) {
+        if (std.ascii.eqlIgnoreCase(haystack[i .. i + needle.len], needle)) return true;
+    }
+    return false;
+}
+
+/// Streaming Y4M reader that reads frame payloads directly into caller-owned buffers,
+/// avoiding per-frame allocations and kernel page-fault overhead.
+pub const Y4mReader = struct {
+    allocator: std.mem.Allocator,
+    file: std.Io.File,
+    sys_io: std.Io,
+    reader: std.Io.File.Reader,
+    reader_buf: []u8,
+
+    width: usize,
+    height: usize,
+    bit_depth: imgio.BitDepth,
+    full_range: bool,
+    y_bytes: usize,
+    c_bytes: usize,
+    frame_bytes: usize,
+
+    pub fn init(allocator: std.mem.Allocator, sys_io: std.Io, file: std.Io.File) !Y4mReader {
+        const reader_buf = try allocator.alloc(u8, 64 * 1024);
+        errdefer allocator.free(reader_buf);
+
+        var r: Y4mReader = .{
+            .allocator = allocator,
+            .file = file,
+            .sys_io = sys_io,
+            .reader = file.readerStreaming(sys_io, reader_buf),
+            .reader_buf = reader_buf,
+            .width = 0,
+            .height = 0,
+            .bit_depth = .b8,
+            .full_range = false,
+            .y_bytes = 0,
+            .c_bytes = 0,
+            .frame_bytes = 0,
+        };
+
+        const line = (r.reader.interface.takeDelimiter('\n') catch |err| switch (err) {
+            error.ReadFailed => return error.ReadFailed,
+            error.StreamTooLong => return error.LineTooLong,
+        }) orelse return error.UnexpectedEof;
+
+        var it = std.mem.tokenizeScalar(u8, line, ' ');
+        const magic = it.next() orelse return error.NotY4M;
+        if (!std.mem.eql(u8, magic, "YUV4MPEG2")) return error.NotY4M;
+
+        while (it.next()) |tok| {
+            if (tok.len == 0) continue;
+            switch (tok[0]) {
+                'W' => r.width = std.fmt.parseInt(usize, tok[1..], 10) catch return error.BadNumber,
+                'H' => r.height = std.fmt.parseInt(usize, tok[1..], 10) catch return error.BadNumber,
+                'I' => if (tok.len < 2 or tok[1] != 'p') return error.UnsupportedInterlace,
+                'C' => {
+                    const ct = tok[1..];
+                    if (!std.mem.startsWith(u8, ct, "420")) return error.UnsupportedChroma;
+                    if (containsIgnoreCase(ct, "p9"))
+                        r.bit_depth = .b9
+                    else if (containsIgnoreCase(ct, "p10"))
+                        r.bit_depth = .b10
+                    else if (containsIgnoreCase(ct, "p12"))
+                        r.bit_depth = .b12
+                    else if (containsIgnoreCase(ct, "p16"))
+                        r.bit_depth = .b16
+                    else
+                        r.bit_depth = .b8;
+                },
+                else => {
+                    if (std.ascii.eqlIgnoreCase(tok, "XCOLORRANGE=FULL")) r.full_range = true;
+                },
+            }
+        }
+        if (r.width == 0 or r.height == 0) return error.InvalidDimensions;
+
+        const bps: usize = if (r.bit_depth == .b8) 1 else 2;
+        const cw = (r.width + 1) / 2;
+        const ch = (r.height + 1) / 2;
+        r.y_bytes = r.width * r.height * bps;
+        r.c_bytes = cw * ch * bps;
+        r.frame_bytes = r.y_bytes + 2 * r.c_bytes;
+        return r;
+    }
+
+    pub fn deinit(self: *Y4mReader) void {
+        self.allocator.free(self.reader_buf);
+        self.* = undefined;
+    }
+
+    /// Reads the next frame payload directly into `dst` (must be `frame_bytes` long).
+    /// Returns false on clean EOF.
+    pub fn readFrameInto(self: *Y4mReader, dst: []u8) !bool {
+        const line = (self.reader.interface.takeDelimiter('\n') catch |err| switch (err) {
+            error.ReadFailed => return error.ReadFailed,
+            error.StreamTooLong => return error.LineTooLong,
+        }) orelse return false;
+        if (!std.mem.startsWith(u8, line, "FRAME")) return error.BadFrameMarker;
+
+        self.reader.interface.readSliceAll(dst[0..self.frame_bytes]) catch |err| switch (err) {
+            error.ReadFailed => return error.ReadFailed,
+            error.EndOfStream => return error.UnexpectedEof,
+        };
+        return true;
+    }
+
+    /// Down-converts a high-bit-depth (>8-bit little-endian u16) YUV420 payload into an 8-bit payload.
+    pub fn convertTo8Bit(self: *const Y4mReader, src: []const u8, dst8: []u8) void {
+        const maxval: u32 = switch (self.bit_depth) {
+            .b8 => 255,
+            .b9 => 511,
+            .b10 => 1023,
+            .b12 => 4095,
+            .b16 => 65535,
+        };
+        const half = maxval / 2;
+        const samples = self.frame_bytes / 2;
+        for (0..samples) |i| {
+            const v: u32 = @as(u32, src[i * 2]) | (@as(u32, src[i * 2 + 1]) << 8);
+            const clamped = @min(v, maxval);
+            dst8[i] = @intCast((clamped * 255 + half) / maxval);
+        }
+    }
+};
 
 pub fn loadImage(allocator: std.mem.Allocator, sys_io: std.Io, path: []const u8) !Image {
     if (hasExtension(path, ".png"))
@@ -571,34 +803,72 @@ fn savePNG(sys_io: std.Io, path: []const u8, rgba_data: []const u8, width: u32, 
     try file.writeStreamingAll(sys_io, png_slice);
 }
 
-fn saveTarga(allocator: std.mem.Allocator, sys_io: std.Io, path: []const u8, bgra_data: []const u8, width: u16, height: u16) !void {
-    const pixels = @as(usize, width) * @as(usize, height);
-    const tga_data = try allocator.alloc(u8, 18 + pixels * 4);
-    defer allocator.free(tga_data);
-
-    tga_data[0] = 0; // ID length
-    tga_data[1] = 0; // Color map type
-    tga_data[2] = 2; // Image type (uncompressed true-color)
-    @memset(tga_data[3..8], 0); // Color map spec (5 bytes, all 0)
-
-    std.mem.writeInt(u16, tga_data[8..10], 0, .little); // X-origin
-    std.mem.writeInt(u16, tga_data[10..12], 0, .little); // Y-origin
-    std.mem.writeInt(u16, tga_data[12..14], width, .little); // Width
-    std.mem.writeInt(u16, tga_data[14..16], height, .little); // Height
-
-    tga_data[16] = 32; // Pixel depth
-    tga_data[17] = 8; // Image descriptor (alpha depth 8)
-
-    var offset: usize = 18;
-    for (0..height) |i| {
-        const row_start = (height - 1 - i) * width * 4;
-        @memcpy(tga_data[offset .. offset + width * 4], bgra_data[row_start .. row_start + width * 4]);
-        offset += width * 4;
+fn convertRgba32RowToBgra(dst: []u8, src: []const u32) void {
+    const n = src.len;
+    var i: usize = 0;
+    if (comptime builtin.cpu.arch.endian() == .little) {
+        const src_bytes = std.mem.sliceAsBytes(src);
+        const mask = @Vector(32, i32){
+            2,  1,  0,  3,  6,  5,  4,  7,
+            10, 9,  8,  11, 14, 13, 12, 15,
+            18, 17, 16, 19, 22, 21, 20, 23,
+            26, 25, 24, 27, 30, 29, 28, 31,
+        };
+        while (i + 8 <= n) : (i += 8) {
+            const v: @Vector(32, u8) = src_bytes[i * 4 ..][0..32].*;
+            dst[i * 4 ..][0..32].* = @shuffle(u8, v, undefined, mask);
+        }
     }
+    while (i < n) : (i += 1) {
+        const color = src[i];
+        dst[i * 4 + 0] = @intCast((color >> 16) & 0xFF); // B
+        dst[i * 4 + 1] = @intCast((color >> 8) & 0xFF); // G
+        dst[i * 4 + 2] = @intCast((color >> 0) & 0xFF); // R
+        dst[i * 4 + 3] = @intCast((color >> 24) & 0xFF); // A
+    }
+}
+
+fn saveTargaFromRgba32(allocator: std.mem.Allocator, sys_io: std.Io, path: []const u8, error_map: []const u32, width: u16, height: u16) !void {
+    const w: usize = width;
+    const h: usize = height;
+    const row_bytes = w * 4;
+
+    var header: [18]u8 = undefined;
+    header[0] = 0; // ID length
+    header[1] = 0; // Color map type
+    header[2] = 2; // Image type (uncompressed true-color)
+    @memset(header[3..8], 0); // Color map spec (5 bytes, all 0)
+    std.mem.writeInt(u16, header[8..10], 0, .little); // X-origin
+    std.mem.writeInt(u16, header[10..12], 0, .little); // Y-origin
+    std.mem.writeInt(u16, header[12..14], width, .little); // Width
+    std.mem.writeInt(u16, header[14..16], height, .little); // Height
+    header[16] = 32; // Pixel depth
+    header[17] = 8; // Image descriptor (alpha depth 8, bottom-left origin)
 
     const file = try std.Io.Dir.cwd().createFile(sys_io, path, .{});
     defer file.close(sys_io);
-    try file.writeStreamingAll(sys_io, tga_data);
+    try file.writeStreamingAll(sys_io, &header);
+
+    if (row_bytes == 0 or h == 0) return;
+
+    // Stream flipped BGRA rows in ~256 KiB chunks to avoid 66+ MB temp allocations at 4K.
+    const chunk_rows: usize = @max(1, @min(h, 262144 / row_bytes));
+    const chunk_buf = try allocator.alloc(u8, chunk_rows * row_bytes);
+    defer allocator.free(chunk_buf);
+
+    var y_out: usize = 0;
+    while (y_out < h) {
+        const rows = @min(chunk_rows, h - y_out);
+        for (0..rows) |r| {
+            const src_y = h - 1 - (y_out + r);
+            convertRgba32RowToBgra(
+                chunk_buf[r * row_bytes ..][0..row_bytes],
+                error_map[src_y * w ..][0..w],
+            );
+        }
+        try file.writeStreamingAll(sys_io, chunk_buf[0 .. rows * row_bytes]);
+        y_out += rows;
+    }
 }
 
 pub fn saveErrorMap(allocator: std.mem.Allocator, sys_io: std.Io, path: []const u8, error_map: []const u32, width: u32, height: u32) !void {
@@ -606,19 +876,13 @@ pub fn saveErrorMap(allocator: std.mem.Allocator, sys_io: std.Io, path: []const 
     if (hasExtension(path, ".tga")) {
         // TGA stores dimensions as u16
         if (width > std.math.maxInt(u16) or height > std.math.maxInt(u16)) return error.ImageTooLargeForTga;
-        // Convert to BGRA for TGA
-        const bgra_data = try allocator.alloc(u8, pixels * 4);
-        defer allocator.free(bgra_data);
-        for (0..pixels) |i| {
-            const color = error_map[i];
-            bgra_data[i * 4 + 0] = @intCast((color >> 16) & 0xFF); // B
-            bgra_data[i * 4 + 1] = @intCast((color >> 8) & 0xFF); // G
-            bgra_data[i * 4 + 2] = @intCast((color >> 0) & 0xFF); // R
-            bgra_data[i * 4 + 3] = @intCast((color >> 24) & 0xFF); // A
-        }
-        try saveTarga(allocator, sys_io, path, bgra_data, @intCast(width), @intCast(height));
+        try saveTargaFromRgba32(allocator, sys_io, path, error_map[0..pixels], @intCast(width), @intCast(height));
     } else {
-        // Convert to RGBA for PNG
+        // On little-endian targets, packed 0xAABBGGRR u32 pixels already have RGBA byte order.
+        if (comptime builtin.cpu.arch.endian() == .little) {
+            try savePNG(sys_io, path, std.mem.sliceAsBytes(error_map[0..pixels]), width, height);
+            return;
+        }
         const rgba_data = try allocator.alloc(u8, pixels * 4);
         defer allocator.free(rgba_data);
         for (0..pixels) |i| {

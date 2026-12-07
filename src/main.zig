@@ -1,7 +1,6 @@
 const std = @import("std");
 const ssim = @import("ssimulacra2.zig");
 const io = @import("io.zig");
-const imgio = @import("simpleimgio");
 const print = std.debug.print;
 const c = @import("c");
 
@@ -83,108 +82,143 @@ pub fn main(proc_init: std.process.Init) !void {
         const dist_file = try std.Io.Dir.cwd().openFile(proc_init.io, dist_path, .{});
         defer dist_file.close(proc_init.io);
 
-        var ref_dec = try imgio.Y4mDecoder.init(allocator, proc_init.io, ref_file);
+        var ref_dec = try io.Y4mReader.init(allocator, proc_init.io, ref_file);
         defer ref_dec.deinit();
-        var dist_dec = try imgio.Y4mDecoder.init(allocator, proc_init.io, dist_file);
+        var dist_dec = try io.Y4mReader.init(allocator, proc_init.io, dist_file);
         defer dist_dec.deinit();
 
-        const ref_full_range = try io.y4mIsFullRange(proc_init.io, ref_file);
-        const dist_full_range = try io.y4mIsFullRange(proc_init.io, dist_file);
+        if (ref_dec.width != dist_dec.width or ref_dec.height != dist_dec.height)
+            return fail("Input videos must have identical dimensions (got {d}x{d} vs {d}x{d})", .{ ref_dec.width, ref_dec.height, dist_dec.width, dist_dec.height }, 2);
 
-        if (ref_dec.header.width != dist_dec.header.width or ref_dec.header.height != dist_dec.header.height)
-            return fail("Input videos must have identical dimensions (got {d}x{d} vs {d}x{d})", .{ ref_dec.header.width, ref_dec.header.height, dist_dec.header.width, dist_dec.header.height }, 2);
+        const w: u32 = @intCast(ref_dec.width);
+        const h: u32 = @intCast(ref_dec.height);
+        const y8_bytes: usize = @as(usize, w) * h;
+        const c8_bytes: usize = @as(usize, (w + 1) / 2) * @as(usize, (h + 1) / 2);
+        const frame8_bytes: usize = y8_bytes + 2 * c8_bytes;
 
-        const w: usize = ref_dec.header.width;
-        const h: usize = ref_dec.header.height;
-        const QueueSlot = struct {
-            ref_frame: ?imgio.YuvFrame = null,
-            dist_frame: ?imgio.YuvFrame = null,
-            index: usize = 0,
-            is_end: bool = false,
+        const FrameBufPair = struct {
+            ref_raw: []u8,
+            dist_raw: []u8,
         };
 
-        const VideoQueue = struct {
+        const ReadyItem = struct {
+            buf_idx: usize,
+            frame_index: usize,
+        };
+
+        const VideoPool = struct {
             const Self = @This();
 
             allocator: std.mem.Allocator,
             io: std.Io,
             mutex: std.Io.Mutex = .init,
-            not_empty: std.Io.Condition = .init,
-            not_full: std.Io.Condition = .init,
+            has_free: std.Io.Condition = .init,
+            has_ready: std.Io.Condition = .init,
 
-            buf: []QueueSlot,
-            head: usize = 0,
-            tail: usize = 0,
-            count: usize = 0,
+            pairs: []FrameBufPair,
+            free_stack: []usize,
+            free_len: usize,
 
-            end_pushed: bool = false,
-            seen_end: bool = false,
+            ready_ring: []ReadyItem,
+            ready_head: usize = 0,
+            ready_tail: usize = 0,
+            ready_count: usize = 0,
+            done_producing: bool = false,
 
-            // written by workers and grown by the producer, so only touched under `mutex`
             scores: std.ArrayList(f64) = .empty,
             err: ?anyerror = null,
 
-            pub fn init(allocator_: std.mem.Allocator, sys_io: std.Io, capacity: usize) !Self {
-                const q: Self = .{
-                    .allocator = allocator_,
+            pub fn init(alloc: std.mem.Allocator, sys_io: std.Io, capacity: usize, ref_bytes: usize, dist_bytes: usize) !Self {
+                const pairs = try alloc.alloc(FrameBufPair, capacity);
+                var initialized: usize = 0;
+                errdefer {
+                    for (pairs[0..initialized]) |p| {
+                        alloc.free(p.ref_raw);
+                        alloc.free(p.dist_raw);
+                    }
+                    alloc.free(pairs);
+                }
+                while (initialized < capacity) : (initialized += 1) {
+                    const rb = try alloc.alloc(u8, ref_bytes);
+                    errdefer alloc.free(rb);
+                    const db = try alloc.alloc(u8, dist_bytes);
+                    pairs[initialized] = .{ .ref_raw = rb, .dist_raw = db };
+                }
+
+                const free_stack = try alloc.alloc(usize, capacity);
+                errdefer alloc.free(free_stack);
+                for (0..capacity) |k| free_stack[k] = k;
+
+                const ready_ring = try alloc.alloc(ReadyItem, capacity);
+                return .{
+                    .allocator = alloc,
                     .io = sys_io,
-                    .buf = try allocator_.alloc(QueueSlot, capacity),
+                    .pairs = pairs,
+                    .free_stack = free_stack,
+                    .free_len = capacity,
+                    .ready_ring = ready_ring,
                 };
-                @memset(q.buf, .{});
-                return q;
             }
 
             pub fn deinit(self: *Self) void {
-                for (self.buf) |*slot| {
-                    if (slot.ref_frame) |*frame| frame.deinit(self.allocator);
-                    if (slot.dist_frame) |*frame| frame.deinit(self.allocator);
+                for (self.pairs) |p| {
+                    self.allocator.free(p.ref_raw);
+                    self.allocator.free(p.dist_raw);
                 }
-                self.allocator.free(self.buf);
+                self.allocator.free(self.pairs);
+                self.allocator.free(self.free_stack);
+                self.allocator.free(self.ready_ring);
                 self.scores.deinit(self.allocator);
                 self.* = undefined;
             }
 
-            pub fn push(self: *Self, slot_in: QueueSlot) !void {
+            pub fn acquireFree(self: *Self) usize {
                 self.mutex.lockUncancelable(self.io);
                 defer self.mutex.unlock(self.io);
-
-                if (!slot_in.is_end and slot_in.index >= self.scores.items.len)
-                    try self.scores.resize(self.allocator, slot_in.index + 1);
-
-                while (self.count == self.buf.len) {
-                    self.not_full.waitUncancelable(self.io, &self.mutex);
+                while (self.free_len == 0) {
+                    self.has_free.waitUncancelable(self.io, &self.mutex);
                 }
-
-                self.buf[self.tail] = slot_in;
-                self.tail = (self.tail + 1) % self.buf.len;
-                self.count += 1;
-
-                if (slot_in.is_end) self.end_pushed = true;
-
-                self.not_empty.signal(self.io);
+                self.free_len -= 1;
+                return self.free_stack[self.free_len];
             }
 
-            pub fn pop(self: *Self) ?QueueSlot {
+            pub fn releaseFree(self: *Self, buf_idx: usize) void {
                 self.mutex.lockUncancelable(self.io);
                 defer self.mutex.unlock(self.io);
+                self.free_stack[self.free_len] = buf_idx;
+                self.free_len += 1;
+                self.has_free.signal(self.io);
+            }
 
-                while (self.count == 0) {
-                    if (self.seen_end) return null;
-                    self.not_empty.waitUncancelable(self.io, &self.mutex);
+            pub fn pushReady(self: *Self, buf_idx: usize, frame_index: usize) !void {
+                self.mutex.lockUncancelable(self.io);
+                defer self.mutex.unlock(self.io);
+                if (frame_index >= self.scores.items.len)
+                    try self.scores.resize(self.allocator, frame_index + 1);
+                self.ready_ring[self.ready_tail] = .{ .buf_idx = buf_idx, .frame_index = frame_index };
+                self.ready_tail = (self.ready_tail + 1) % self.ready_ring.len;
+                self.ready_count += 1;
+                self.has_ready.signal(self.io);
+            }
+
+            pub fn finishProducing(self: *Self) void {
+                self.mutex.lockUncancelable(self.io);
+                defer self.mutex.unlock(self.io);
+                self.done_producing = true;
+                self.has_ready.broadcast(self.io);
+            }
+
+            pub fn popReady(self: *Self) ?ReadyItem {
+                self.mutex.lockUncancelable(self.io);
+                defer self.mutex.unlock(self.io);
+                while (self.ready_count == 0) {
+                    if (self.done_producing) return null;
+                    self.has_ready.waitUncancelable(self.io, &self.mutex);
                 }
-
-                const slot = self.buf[self.head];
-                self.buf[self.head] = .{};
-                self.head = (self.head + 1) % self.buf.len;
-                self.count -= 1;
-
-                if (slot.is_end) {
-                    self.seen_end = true;
-                    self.not_empty.broadcast(self.io);
-                }
-
-                self.not_full.signal(self.io);
-                return slot;
+                const item = self.ready_ring[self.ready_head];
+                self.ready_head = (self.ready_head + 1) % self.ready_ring.len;
+                self.ready_count -= 1;
+                return item;
             }
 
             pub fn storeScore(self: *Self, index: usize, score: f64) void {
@@ -202,129 +236,141 @@ pub fn main(proc_init: std.process.Init) !void {
 
         const WorkerCtx = struct {
             allocator: std.mem.Allocator,
-            queue: *VideoQueue,
+            pool: ?*VideoPool,
+            ref_dec: *const io.Y4mReader,
+            dist_dec: *const io.Y4mReader,
             width: u32,
             height: u32,
+            y8_bytes: usize,
+            c8_bytes: usize,
             progress: *std.atomic.Value(usize),
-            ref_rgb: []u8,
-            dist_rgb: []u8,
+            ref_8bit: []u8,
+            dist_8bit: []u8,
             workspace: ssim.Workspace,
-            ref_full_range: bool,
-            dist_full_range: bool,
 
             pub fn init(
                 alloc: std.mem.Allocator,
-                queue: *VideoQueue,
+                pool: ?*VideoPool,
+                ref_d: *const io.Y4mReader,
+                dist_d: *const io.Y4mReader,
                 width: u32,
                 height: u32,
+                y8_b: usize,
+                c8_b: usize,
+                f8_b: usize,
                 progress: *std.atomic.Value(usize),
-                ref_full: bool,
-                dist_full: bool,
             ) !@This() {
-                const pixels = @as(usize, width) * @as(usize, height);
+                const ref_8bit: []u8 = if (ref_d.bit_depth != .b8) try alloc.alloc(u8, f8_b) else &.{};
+                errdefer if (ref_8bit.len > 0) alloc.free(ref_8bit);
+                const dist_8bit: []u8 = if (dist_d.bit_depth != .b8) try alloc.alloc(u8, f8_b) else &.{};
+                errdefer if (dist_8bit.len > 0) alloc.free(dist_8bit);
                 return .{
                     .allocator = alloc,
-                    .queue = queue,
+                    .pool = pool,
+                    .ref_dec = ref_d,
+                    .dist_dec = dist_d,
                     .width = width,
                     .height = height,
+                    .y8_bytes = y8_b,
+                    .c8_bytes = c8_b,
                     .progress = progress,
-                    .ref_rgb = try alloc.alloc(u8, pixels * 3),
-                    .dist_rgb = try alloc.alloc(u8, pixels * 3),
+                    .ref_8bit = ref_8bit,
+                    .dist_8bit = dist_8bit,
                     .workspace = try ssim.Workspace.init(alloc, width, height),
-                    .ref_full_range = ref_full,
-                    .dist_full_range = dist_full,
                 };
             }
 
             pub fn deinit(ctx: *@This()) void {
-                ctx.allocator.free(ctx.ref_rgb);
-                ctx.allocator.free(ctx.dist_rgb);
+                if (ctx.ref_8bit.len > 0) ctx.allocator.free(ctx.ref_8bit);
+                if (ctx.dist_8bit.len > 0) ctx.allocator.free(ctx.dist_8bit);
                 ctx.workspace.deinit();
             }
 
-            fn processSlot(ctx: *@This(), slot: QueueSlot) !f64 {
-                var ref_frame = slot.ref_frame.?;
-                defer ref_frame.deinit(ctx.allocator);
-                var dist_frame = slot.dist_frame.?;
-                defer dist_frame.deinit(ctx.allocator);
+            fn scorePair(ctx: *@This(), ref_raw: []const u8, dist_raw: []const u8) !f64 {
+                const ref_b: []const u8 = if (ctx.ref_dec.bit_depth == .b8) ref_raw else blk: {
+                    ctx.ref_dec.convertTo8Bit(ref_raw, ctx.ref_8bit);
+                    break :blk ctx.ref_8bit;
+                };
+                const dist_b: []const u8 = if (ctx.dist_dec.bit_depth == .b8) dist_raw else blk: {
+                    ctx.dist_dec.convertTo8Bit(dist_raw, ctx.dist_8bit);
+                    break :blk ctx.dist_8bit;
+                };
 
-                try io.yuv420FrameToRGB8Into(
-                    ctx.allocator,
-                    ctx.ref_rgb,
-                    ref_frame,
-                    ctx.ref_full_range,
-                );
+                const yb = ctx.y8_bytes;
+                const cb = ctx.c8_bytes;
+                const ref_yuv: ssim.Yuv420Frame = .{
+                    .y = ref_b[0..yb],
+                    .u = ref_b[yb .. yb + cb],
+                    .v = ref_b[yb + cb .. yb + 2 * cb],
+                    .full_range = ctx.ref_dec.full_range,
+                };
+                const dist_yuv: ssim.Yuv420Frame = .{
+                    .y = dist_b[0..yb],
+                    .u = dist_b[yb .. yb + cb],
+                    .v = dist_b[yb + cb .. yb + 2 * cb],
+                    .full_range = ctx.dist_dec.full_range,
+                };
 
-                try io.yuv420FrameToRGB8Into(
-                    ctx.allocator,
-                    ctx.dist_rgb,
-                    dist_frame,
-                    ctx.dist_full_range,
-                );
-
-                const score = try ssim.computeSsimu2WithWorkspace(
+                const score = try ssim.computeSsimu2Yuv420WithWorkspace(
                     &ctx.workspace,
-                    ctx.ref_rgb,
-                    ctx.dist_rgb,
+                    ref_yuv,
+                    dist_yuv,
                     ctx.width,
                     ctx.height,
-                    3,
-                    null,
                 );
-
                 _ = ctx.progress.fetchAdd(1, .monotonic);
                 return score;
             }
 
             pub fn worker(ctx: *@This()) void {
-                while (ctx.queue.pop()) |slot| {
-                    if (slot.is_end) continue;
-                    // keep draining after an error so the producer never blocks on a full queue
-                    const score = ctx.processSlot(slot) catch |e| {
-                        ctx.queue.setError(e);
+                const pool = ctx.pool.?;
+                while (pool.popReady()) |item| {
+                    const pair = pool.pairs[item.buf_idx];
+                    const score = ctx.scorePair(pair.ref_raw, pair.dist_raw) catch |e| {
+                        pool.releaseFree(item.buf_idx);
+                        pool.setError(e);
                         continue;
                     };
-                    ctx.queue.storeScore(slot.index, score);
+                    pool.releaseFree(item.buf_idx);
+                    pool.storeScore(item.frame_index, score);
                 }
             }
         };
-
-        const queue_capacity: usize = @max(32, thread_count * 4);
 
         if (thread_count == 1) {
             var scores_list: std.ArrayList(f64) = .empty;
             defer scores_list.deinit(allocator);
 
+            const ref_raw = try allocator.alloc(u8, ref_dec.frame_bytes);
+            defer allocator.free(ref_raw);
+            const dist_raw = try allocator.alloc(u8, dist_dec.frame_bytes);
+            defer allocator.free(dist_raw);
+
             var progress = std.atomic.Value(usize).init(0);
             var worker_ctx = try WorkerCtx.init(
                 allocator,
-                undefined,
-                @intCast(w),
-                @intCast(h),
+                null,
+                &ref_dec,
+                &dist_dec,
+                w,
+                h,
+                y8_bytes,
+                c8_bytes,
+                frame8_bytes,
                 &progress,
-                ref_full_range,
-                dist_full_range,
             );
             defer worker_ctx.deinit();
 
             var produced: usize = 0;
             while (true) {
-                const ref_opt = try ref_dec.readFrame();
-                const dist_opt = try dist_dec.readFrame();
+                const ref_ok = try ref_dec.readFrameInto(ref_raw);
+                const dist_ok = try dist_dec.readFrameInto(dist_raw);
 
-                if (ref_opt == null and dist_opt == null) break;
-                if (ref_opt == null or dist_opt == null)
+                if (!ref_ok and !dist_ok) break;
+                if (!ref_ok or !dist_ok)
                     return fail("Input videos have different frame counts", .{}, 2);
 
-                const ref_frame = ref_opt.?;
-                const dist_frame = dist_opt.?;
-
-                try scores_list.append(allocator, try worker_ctx.processSlot(.{
-                    .ref_frame = ref_frame,
-                    .dist_frame = dist_frame,
-                    .index = produced,
-                }));
-
+                try scores_list.append(allocator, try worker_ctx.scorePair(ref_raw, dist_raw));
                 produced += 1;
 
                 if (!json_output) {
@@ -359,12 +405,12 @@ pub fn main(proc_init: std.process.Init) !void {
             return;
         }
 
-        var queue = try VideoQueue.init(allocator, proc_init.io, queue_capacity);
-        defer queue.deinit();
+        const pool_capacity: usize = @max(8, thread_count + 2);
+        var pool = try VideoPool.init(allocator, proc_init.io, pool_capacity, ref_dec.frame_bytes, dist_dec.frame_bytes);
+        defer pool.deinit();
 
         var progress = std.atomic.Value(usize).init(0);
 
-        // every worker gets its own thread; this thread only reads frames and feeds the queue
         var threads = try allocator.alloc(std.Thread, thread_count);
         defer allocator.free(threads);
 
@@ -378,12 +424,15 @@ pub fn main(proc_init: std.process.Init) !void {
         while (worker_ctxs_len < worker_ctxs.len) : (worker_ctxs_len += 1) {
             worker_ctxs[worker_ctxs_len] = try WorkerCtx.init(
                 allocator,
-                &queue,
-                @intCast(w),
-                @intCast(h),
+                &pool,
+                &ref_dec,
+                &dist_dec,
+                w,
+                h,
+                y8_bytes,
+                c8_bytes,
+                frame8_bytes,
                 &progress,
-                ref_full_range,
-                dist_full_range,
             );
         }
 
@@ -393,23 +442,23 @@ pub fn main(proc_init: std.process.Init) !void {
 
         var produced: usize = 0;
         while (true) {
-            const ref_opt = try ref_dec.readFrame();
-            const dist_opt = try dist_dec.readFrame();
+            const buf_idx = pool.acquireFree();
+            const pair = pool.pairs[buf_idx];
+            const ref_ok = try ref_dec.readFrameInto(pair.ref_raw);
+            const dist_ok = try dist_dec.readFrameInto(pair.dist_raw);
 
-            if (ref_opt == null and dist_opt == null) break;
-            if (ref_opt == null or dist_opt == null)
+            if (!ref_ok and !dist_ok) {
+                pool.releaseFree(buf_idx);
+                break;
+            }
+            if (!ref_ok or !dist_ok) {
+                pool.releaseFree(buf_idx);
+                pool.finishProducing();
+                for (threads) |t| t.join();
                 return fail("Input videos have different frame counts", .{}, 2);
+            }
 
-            const ref_frame = ref_opt.?;
-            const dist_frame = dist_opt.?;
-
-            try queue.push(.{
-                .ref_frame = ref_frame,
-                .dist_frame = dist_frame,
-                .index = produced,
-                .is_end = false,
-            });
-
+            try pool.pushReady(buf_idx, produced);
             produced += 1;
 
             if (!json_output) {
@@ -418,12 +467,11 @@ pub fn main(proc_init: std.process.Init) !void {
             }
         }
 
-        try queue.push(.{ .is_end = true });
-
+        pool.finishProducing();
         for (threads) |t| t.join();
 
-        if (queue.err) |e| return fail("SSIMULACRA2 computation failed: {s}", .{@errorName(e)}, 3);
-        const scores_list = queue.scores;
+        if (pool.err) |e| return fail("SSIMULACRA2 computation failed: {s}", .{@errorName(e)}, 3);
+        const scores_list = pool.scores;
 
         if (!json_output and produced > 0)
             print("\r" ++ @as([60]u8, @splat(' ')) ++ "\r", .{});
@@ -451,8 +499,11 @@ pub fn main(proc_init: std.process.Init) !void {
         return;
     }
 
-    // `-t 1` keeps everything on this thread
-    const use_threads = (thread_count_opt orelse cpu_threads) > 1;
+    const image_threads: usize = blk: {
+        const t = thread_count_opt orelse cpu_threads;
+        break :blk if (t == 0) 1 else t;
+    };
+    const use_threads = image_threads > 1;
 
     // decode the distorted image on a second thread while this one decodes the reference
     const Loader = struct {
@@ -486,14 +537,17 @@ pub fn main(proc_init: std.process.Init) !void {
     if (ref_image.width != dist_image.width or ref_image.height != dist_image.height)
         return fail("Input images must have identical dimensions (got {d}x{d} vs {d}x{d})", .{ ref_image.width, ref_image.height, dist_image.width, dist_image.height }, 2);
 
-    // Convert both to 3-channel RGB ignoring alpha (if present)
-    const ref_has_alpha: bool = ref_image.channels != 3;
-    const ref_rgb: []u8 = if (ref_has_alpha) try io.toRGB8(allocator, ref_image) else ref_image.data;
-    defer if (ref_has_alpha) allocator.free(ref_rgb);
+    // Avoid stripping alpha when both images are already 4-channel RGBA; otherwise normalize to RGB8
+    const both_rgba = (ref_image.channels == 4 and dist_image.channels == 4);
+    const score_channels: u32 = if (both_rgba) 4 else 3;
 
-    const dst_has_alpha: bool = dist_image.channels != 3;
-    const dist_rgb: []u8 = if (dst_has_alpha) try io.toRGB8(allocator, dist_image) else dist_image.data;
-    defer if (dst_has_alpha) allocator.free(dist_rgb);
+    const ref_needs_conv: bool = !both_rgba and ref_image.channels != 3;
+    const ref_buf: []u8 = if (ref_needs_conv) try io.toRGB8(allocator, ref_image) else ref_image.data;
+    defer if (ref_needs_conv) allocator.free(ref_buf);
+
+    const dist_needs_conv: bool = !both_rgba and dist_image.channels != 3;
+    const dist_buf: []u8 = if (dist_needs_conv) try io.toRGB8(allocator, dist_image) else dist_image.data;
+    defer if (dist_needs_conv) allocator.free(dist_buf);
 
     // Allocate error map buffer if requested
     var error_map_buffer: ?[]u32 = null;
@@ -504,11 +558,16 @@ pub fn main(proc_init: std.process.Init) !void {
         error_map_buffer = try allocator.alloc(u32, pixel_count);
     }
 
-    // the error map needs every scale in one pass, so it stays on one thread
-    const score_result = if (use_threads and error_map_buffer == null)
-        ssim.computeSsimu2Parallel(allocator, ref_rgb, dist_rgb, @intCast(ref_image.width), @intCast(ref_image.height), 3)
-    else
-        ssim.computeSsimu2(allocator, ref_rgb, dist_rgb, @intCast(ref_image.width), @intCast(ref_image.height), 3, error_map_buffer);
+    const score_result = ssim.computeSsimu2Threaded(
+        allocator,
+        ref_buf,
+        dist_buf,
+        @intCast(ref_image.width),
+        @intCast(ref_image.height),
+        score_channels,
+        error_map_buffer,
+        image_threads,
+    );
     const score = score_result catch |e| {
         switch (e) {
             ssim.Ssimu2Error.InvalidChannelCount => {
@@ -594,7 +653,7 @@ fn usage() void {
         \\options:
         \\  --json                 output result as json
         \\  --err-map <out>        save error map to .png/.tga
-        \\  -t, --threads <n>      worker threads (default: CPU threads; images use up to 2)
+        \\  -t, --threads <n>      worker threads (default: CPU threads)
         \\  -h, --help             show this help
         \\  -v, --version          show version information
     , .{});

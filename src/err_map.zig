@@ -1,6 +1,9 @@
 const std = @import("std");
 const math = std.math;
 
+const F32x8 = @Vector(8, f32);
+const U32x8 = @Vector(8, u32);
+
 const Color = extern union {
     vals: extern struct {
         r: u8,
@@ -10,10 +13,6 @@ const Color = extern union {
     },
     concat: u32,
 };
-
-fn lerp(a: u8, b: u8, t: f32) u8 {
-    return @trunc(@as(f32, @floatFromInt(a)) * (1.0 - t) + @as(f32, @floatFromInt(b)) * t);
-}
 
 fn turboColor(x: f32) Color {
     const kRedVec4: @Vector(4, f32) = .{ 0.13572138, 4.61539260, -42.66032258, 132.13108234 };
@@ -58,53 +57,247 @@ pub const TURBO_MAP = blk: {
     break :blk map;
 };
 
-pub fn generateErrorMap(error_accum: []const f32, error_map: []u32, stride: u32, w: u32, h: u32) void {
-    for (0..h) |y| {
-        const row_offset = y * stride;
-        const out_row_offset = y * w;
-        for (0..w) |x| {
-            var ssim = error_accum[row_offset + x];
+fn errToFloatIdx(x: f64) f64 {
+    var s = x * 0.9562382616834844;
+    s = 2.326765642916932 * s - 0.020884521182843837 * s * s + 6.248496625763138e-05 * s * s * s;
+    if (s <= 0.0) return 0.0;
+    const score = 100.0 - 10.0 * math.pow(f64, s, 0.6276336467831387);
+    const norm = 1.0 - score / 100.0;
+    return 255.0 * @max(0.0, @min(norm, 1.0));
+}
 
-            ssim = ssim * 0.9562382616834844;
-            ssim = 2.326765642916932 * ssim - 0.020884521182843837 * ssim * ssim + 6.248496625763138e-05 * ssim * ssim * ssim;
+const ERR_LUT_LEN = 4096;
 
-            if (ssim > 0.0)
-                ssim = 100.0 - 10.0 * math.pow(f32, ssim, 0.6276336467831387)
-            else
-                ssim = 100.0;
+const ErrMapTables = struct {
+    thresh: [257]f32,
+    lut: [ERR_LUT_LEN]u8,
+    u_scale: f32,
+};
 
-            ssim = 1.0 - ssim / 100.0;
+/// Precomputes the exact monotone step thresholds of the SSIMULACRA2 score transfer
+/// function and a 4096-entry sqrt-indexed lookup table so generateErrorMap needs
+/// zero runtime pow() calls while matching the exact transfer function.
+const ERR_TABLES: ErrMapTables = blk: {
+    @setEvalBranchQuota(2_000_000);
+    var thresh: [257]f32 = undefined;
+    thresh[0] = -1e30;
+    thresh[256] = 1e30;
+    for (1..256) |k| {
+        const target: f64 = @floatFromInt(k);
+        var lo: f64 = 0.0;
+        var hi: f64 = 25.0;
+        for (0..64) |_| {
+            const mid = 0.5 * (lo + hi);
+            if (errToFloatIdx(mid) < target) {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        thresh[k] = @floatCast(hi);
+    }
 
-            const value: i32 = @trunc(255.0 * @max(0.0, @min(ssim, 1.0)));
-            error_map[out_row_offset + x] = TURBO_MAP[@intCast(value)];
+    const u_max: f64 = @sqrt(@as(f64, thresh[255])) * 1.001;
+    const u_scale_f64: f64 = @as(f64, ERR_LUT_LEN - 1) / u_max;
+    var lut: [ERR_LUT_LEN]u8 = undefined;
+    for (0..ERR_LUT_LEN) |j| {
+        const u = (@as(f64, @floatFromInt(j)) + 0.5) / u_scale_f64;
+        const idx_f = @trunc(errToFloatIdx(u * u));
+        const idx_u: usize = @intFromFloat(@max(0.0, @min(idx_f, 255.0)));
+        lut[j] = @intCast(idx_u);
+    }
+
+    break :blk .{
+        .thresh = thresh,
+        .lut = lut,
+        .u_scale = @floatCast(u_scale_f64),
+    };
+};
+
+inline fn loadPtr8(ptr: [*]const f32) F32x8 {
+    return @as(*align(1) const F32x8, @ptrCast(ptr)).*;
+}
+
+inline fn storePtr8(ptr: [*]f32, value: F32x8) void {
+    @as(*align(1) F32x8, @ptrCast(ptr)).* = value;
+}
+
+inline fn errValueToTurbo(x: f32) u32 {
+    const u = @sqrt(@max(x, 0.0)) * ERR_TABLES.u_scale;
+    const li: usize = @intFromFloat(@min(u, @as(f32, ERR_LUT_LEN - 1)));
+    var idx: usize = ERR_TABLES.lut[li];
+    idx += @intFromBool(x >= ERR_TABLES.thresh[idx + 1]);
+    idx -= @intFromBool(x < ERR_TABLES.thresh[idx]);
+    return TURBO_MAP[idx];
+}
+
+pub fn generateErrorMapRows(error_accum: []const f32, error_map: []u32, stride: u32, w: u32, y0: u32, y1: u32) void {
+    const zero: F32x8 = @splat(0.0);
+    const scale_v: F32x8 = @splat(ERR_TABLES.u_scale);
+    const max_i: F32x8 = @splat(@as(f32, ERR_LUT_LEN - 1));
+
+    var y: usize = y0;
+    while (y < y1) : (y += 1) {
+        const src_row = error_accum[y * stride ..].ptr;
+        const dst_row = error_map[y * w ..].ptr;
+        var x: usize = 0;
+        while (x + 8 <= w) : (x += 8) {
+            const v = loadPtr8(src_row + x);
+            const li: [8]u32 = @as(U32x8, @intFromFloat(@min(@sqrt(@max(v, zero)) * scale_v, max_i)));
+            const xv: [8]f32 = v;
+            inline for (0..8) |k| {
+                var idx: usize = ERR_TABLES.lut[li[k]];
+                const xk = xv[k];
+                idx += @intFromBool(xk >= ERR_TABLES.thresh[idx + 1]);
+                idx -= @intFromBool(xk < ERR_TABLES.thresh[idx]);
+                dst_row[x + k] = TURBO_MAP[idx];
+            }
+        }
+        while (x < w) : (x += 1) {
+            dst_row[x] = errValueToTurbo(src_row[x]);
         }
     }
 }
 
-inline fn bilinearSample(src: []const f32, fx: f32, fy: f32, stride: u32, w: u32, h: u32) f32 {
-    const x_scaled = fx * @as(f32, @floatFromInt(w));
-    const y_scaled = fy * @as(f32, @floatFromInt(h));
+pub fn generateErrorMapRowsInPlace(error_map: []u32, w: u32, y0: u32, y1: u32) void {
+    const zero: F32x8 = @splat(0.0);
+    const scale_v: F32x8 = @splat(ERR_TABLES.u_scale);
+    const max_i: F32x8 = @splat(@as(f32, ERR_LUT_LEN - 1));
 
-    const x_floor = @floor(x_scaled);
-    const y_floor = @floor(y_scaled);
+    var y: usize = y0;
+    while (y < y1) : (y += 1) {
+        const dst_row = error_map[y * w ..].ptr;
+        var x: usize = 0;
+        while (x + 8 <= w) : (x += 8) {
+            const raw: U32x8 = @as(*align(1) const U32x8, @ptrCast(dst_row + x)).*;
+            const v: F32x8 = @bitCast(raw);
+            const li: [8]u32 = @as(U32x8, @intFromFloat(@min(@sqrt(@max(v, zero)) * scale_v, max_i)));
+            const xv: [8]f32 = v;
+            inline for (0..8) |k| {
+                var idx: usize = ERR_TABLES.lut[li[k]];
+                const xk = xv[k];
+                idx += @intFromBool(xk >= ERR_TABLES.thresh[idx + 1]);
+                idx -= @intFromBool(xk < ERR_TABLES.thresh[idx]);
+                dst_row[x + k] = TURBO_MAP[idx];
+            }
+        }
+        while (x < w) : (x += 1) {
+            dst_row[x] = errValueToTurbo(@bitCast(dst_row[x]));
+        }
+    }
+}
 
-    const fx_frac = x_scaled - x_floor;
-    const fy_frac = y_scaled - y_floor;
+pub fn generateErrorMapInPlace(error_map: []u32, w: u32, h: u32) void {
+    generateErrorMapRowsInPlace(error_map, w, 0, h);
+}
 
-    const ix0: i32 = @trunc(@max(0.0, @min(x_floor, @as(f32, @floatFromInt(w - 1)))));
-    const iy0: i32 = @trunc(@max(0.0, @min(y_floor, @as(f32, @floatFromInt(h - 1)))));
-    const ix1: i32 = @trunc(@max(0.0, @min(x_floor + 1.0, @as(f32, @floatFromInt(w - 1)))));
-    const iy1: i32 = @trunc(@max(0.0, @min(y_floor + 1.0, @as(f32, @floatFromInt(h - 1)))));
+pub fn generateErrorMap(error_accum: []const f32, error_map: []u32, stride: u32, w: u32, h: u32) void {
+    generateErrorMapRows(error_accum, error_map, stride, w, 0, h);
+}
 
-    const f00 = src[@as(usize, @intCast(iy0)) * stride + @as(usize, @intCast(ix0))];
-    const f10 = src[@as(usize, @intCast(iy0)) * stride + @as(usize, @intCast(ix1))];
-    const f01 = src[@as(usize, @intCast(iy1)) * stride + @as(usize, @intCast(ix0))];
-    const f11 = src[@as(usize, @intCast(iy1)) * stride + @as(usize, @intCast(ix1))];
+inline fn interleaveLoHi(a: F32x8, b: F32x8) [2]F32x8 {
+    const lo_mask = [8]i32{ 0, ~@as(i32, 0), 1, ~@as(i32, 1), 2, ~@as(i32, 2), 3, ~@as(i32, 3) };
+    const hi_mask = [8]i32{ 4, ~@as(i32, 4), 5, ~@as(i32, 5), 6, ~@as(i32, 6), 7, ~@as(i32, 7) };
+    return .{ @shuffle(f32, a, b, lo_mask), @shuffle(f32, a, b, hi_mask) };
+}
 
-    const lerp0 = f00 * (1.0 - fx_frac) + f10 * fx_frac;
-    const lerp1 = f01 * (1.0 - fx_frac) + f11 * fx_frac;
+pub fn upscaleAndAccumulateRows(
+    src: []const f32,
+    dst: []f32,
+    src_stride: u32,
+    src_w: u32,
+    src_h: u32,
+    dst_stride: u32,
+    dst_w: u32,
+    dst_h: u32,
+    y0: u32,
+    y1: u32,
+) void {
+    const h_scale: f32 = @as(f32, @floatFromInt(src_h)) / @as(f32, @floatFromInt(dst_h));
+    const w_scale: f32 = @as(f32, @floatFromInt(src_w)) / @as(f32, @floatFromInt(dst_w));
+    const max_sx: f32 = @floatFromInt(src_w - 1);
+    const max_sy: f32 = @floatFromInt(src_h - 1);
+    const half: F32x8 = @splat(0.5);
+    const q25: F32x8 = @splat(0.25);
+    const q75: F32x8 = @splat(0.75);
 
-    return lerp0 * (1.0 - fy_frac) + lerp1 * fy_frac;
+    const exact_2x = (dst_w == src_w * 2);
+    const exact_4x = (dst_w == src_w * 4);
+
+    var y: usize = y0;
+    while (y < y1) : (y += 1) {
+        const y_scaled = @as(f32, @floatFromInt(y)) * h_scale;
+        const y_floor = @floor(y_scaled);
+        const fy_frac = y_scaled - y_floor;
+        const wy0: f32 = 1.0 - fy_frac;
+        const wy1: f32 = fy_frac;
+        const iy0: usize = @intFromFloat(@max(0.0, @min(y_floor, max_sy)));
+        const iy1: usize = @intFromFloat(@max(0.0, @min(y_floor + 1.0, max_sy)));
+
+        const r0 = src[iy0 * src_stride ..].ptr;
+        const r1 = src[iy1 * src_stride ..].ptr;
+        const d_row = dst[y * dst_stride ..].ptr;
+        const wy0v: F32x8 = @splat(wy0);
+        const wy1v: F32x8 = @splat(wy1);
+
+        if (exact_2x) {
+            var sx: usize = 0;
+            while (sx + 8 < src_w) : (sx += 8) {
+                const a0 = @mulAdd(F32x8, loadPtr8(r0 + sx), wy0v, loadPtr8(r1 + sx) * wy1v);
+                const a1 = @mulAdd(F32x8, loadPtr8(r0 + sx + 1), wy0v, loadPtr8(r1 + sx + 1) * wy1v);
+                const mid = (a0 + a1) * half;
+                const pairs = interleaveLoHi(a0, mid);
+                const dx = sx * 2;
+                storePtr8(d_row + dx, loadPtr8(d_row + dx) + pairs[0]);
+                storePtr8(d_row + dx + 8, loadPtr8(d_row + dx + 8) + pairs[1]);
+            }
+            while (sx < src_w) : (sx += 1) {
+                const sx1 = @min(sx + 1, src_w - 1);
+                const v0 = r0[sx] * wy0 + r1[sx] * wy1;
+                const v1 = r0[sx1] * wy0 + r1[sx1] * wy1;
+                d_row[sx * 2] += v0;
+                d_row[sx * 2 + 1] += 0.5 * (v0 + v1);
+            }
+        } else if (exact_4x) {
+            var sx: usize = 0;
+            while (sx + 8 < src_w) : (sx += 8) {
+                const a0 = @mulAdd(F32x8, loadPtr8(r0 + sx), wy0v, loadPtr8(r1 + sx) * wy1v);
+                const a1 = @mulAdd(F32x8, loadPtr8(r0 + sx + 1), wy0v, loadPtr8(r1 + sx + 1) * wy1v);
+                const p1 = @mulAdd(F32x8, a0, q75, a1 * q25);
+                const p2 = (a0 + a1) * half;
+                const p3 = @mulAdd(F32x8, a0, q25, a1 * q75);
+                const e02 = interleaveLoHi(a0, p2);
+                const o13 = interleaveLoHi(p1, p3);
+                const g0 = interleaveLoHi(e02[0], o13[0]);
+                const g1 = interleaveLoHi(e02[1], o13[1]);
+                const dx = sx * 4;
+                storePtr8(d_row + dx + 0, loadPtr8(d_row + dx + 0) + g0[0]);
+                storePtr8(d_row + dx + 8, loadPtr8(d_row + dx + 8) + g0[1]);
+                storePtr8(d_row + dx + 16, loadPtr8(d_row + dx + 16) + g1[0]);
+                storePtr8(d_row + dx + 24, loadPtr8(d_row + dx + 24) + g1[1]);
+            }
+            while (sx < src_w) : (sx += 1) {
+                const sx1 = @min(sx + 1, src_w - 1);
+                const v0 = r0[sx] * wy0 + r1[sx] * wy1;
+                const v1 = r0[sx1] * wy0 + r1[sx1] * wy1;
+                d_row[sx * 4 + 0] += v0;
+                d_row[sx * 4 + 1] += v0 * 0.75 + v1 * 0.25;
+                d_row[sx * 4 + 2] += (v0 + v1) * 0.5;
+                d_row[sx * 4 + 3] += v0 * 0.25 + v1 * 0.75;
+            }
+        } else {
+            for (0..dst_w) |x| {
+                const x_scaled = @as(f32, @floatFromInt(x)) * w_scale;
+                const x_floor = @floor(x_scaled);
+                const fx_frac = x_scaled - x_floor;
+                const ix0: usize = @intFromFloat(@max(0.0, @min(x_floor, max_sx)));
+                const ix1: usize = @intFromFloat(@max(0.0, @min(x_floor + 1.0, max_sx)));
+                const v0 = r0[ix0] * wy0 + r1[ix0] * wy1;
+                const v1 = r0[ix1] * wy0 + r1[ix1] * wy1;
+                d_row[x] += v0 * (1.0 - fx_frac) + v1 * fx_frac;
+            }
+        }
+    }
 }
 
 pub fn upscaleAndAccumulate(
@@ -117,15 +310,50 @@ pub fn upscaleAndAccumulate(
     dst_w: u32,
     dst_h: u32,
 ) void {
-    const h_scale: f32 = 1.0 / @as(f32, @floatFromInt(dst_h));
-    const w_scale: f32 = 1.0 / @as(f32, @floatFromInt(dst_w));
-    for (0..dst_h) |y| {
-        const fy = @as(f32, @floatFromInt(y)) * h_scale;
-        const row_offset = y * dst_stride;
-        for (0..dst_w) |x| {
-            const fx = @as(f32, @floatFromInt(x)) * w_scale;
-            const value = bilinearSample(src, fx, fy, src_stride, src_w, src_h);
-            dst[row_offset + x] += value;
-        }
+    upscaleAndAccumulateRows(src, dst, src_stride, src_w, src_h, dst_stride, dst_w, dst_h, 0, dst_h);
+}
+
+test "generateErrorMap matches reference pow transfer" {
+    const N = 2048;
+    var src: [N]f32 = undefined;
+    var dst: [N]u32 = undefined;
+    for (0..N) |i| {
+        src[i] = @as(f32, @floatFromInt(i)) * (25.0 / @as(f32, N));
     }
+    generateErrorMap(&src, &dst, N, N, 1);
+    var inplace: [N]u32 = undefined;
+    for (0..N) |i| inplace[i] = @bitCast(src[i]);
+    generateErrorMapInPlace(&inplace, N, 1);
+    try std.testing.expectEqualSlices(u32, &dst, &inplace);
+    for (0..N) |i| {
+        var ssim = src[i] * 0.9562382616834844;
+        ssim = 2.326765642916932 * ssim - 0.020884521182843837 * ssim * ssim + 6.248496625763138e-05 * ssim * ssim * ssim;
+        if (ssim > 0.0)
+            ssim = 100.0 - 10.0 * math.pow(f32, ssim, 0.6276336467831387)
+        else
+            ssim = 100.0;
+        ssim = 1.0 - ssim / 100.0;
+        const ref_idx: usize = @intCast(@as(i32, @intFromFloat(@trunc(255.0 * @max(0.0, @min(ssim, 1.0))))));
+        const ok = (dst[i] == TURBO_MAP[ref_idx]) or
+            (ref_idx > 0 and dst[i] == TURBO_MAP[ref_idx - 1]) or
+            (ref_idx < 255 and dst[i] == TURBO_MAP[ref_idx + 1]);
+        try std.testing.expect(ok);
+    }
+}
+
+test "upscaleAndAccumulate 2x and 4x match bilinear" {
+    var src: [16 * 8]f32 = undefined;
+    for (&src, 0..) |*v, i| v.* = @as(f32, @floatFromInt(i)) * 0.125;
+
+    var dst2: [32 * 16]f32 = @splat(0.0);
+    upscaleAndAccumulate(&src, &dst2, 16, 16, 8, 32, 32, 16);
+    try std.testing.expectApproxEqAbs(src[0], dst2[0], 1e-5);
+    try std.testing.expectApproxEqAbs(0.5 * (src[0] + src[1]), dst2[1], 1e-5);
+
+    var dst4: [64 * 32]f32 = @splat(0.0);
+    upscaleAndAccumulate(&src, &dst4, 16, 16, 8, 64, 64, 32);
+    try std.testing.expectApproxEqAbs(src[0], dst4[0], 1e-5);
+    try std.testing.expectApproxEqAbs(0.75 * src[0] + 0.25 * src[1], dst4[1], 1e-5);
+    try std.testing.expectApproxEqAbs(0.5 * src[0] + 0.5 * src[1], dst4[2], 1e-5);
+    try std.testing.expectApproxEqAbs(0.25 * src[0] + 0.75 * src[1], dst4[3], 1e-5);
 }

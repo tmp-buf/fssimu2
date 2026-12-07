@@ -15,7 +15,7 @@ fn makeSRGBToLinearLUT() [256]f32 {
     return lut;
 }
 
-const SRGB_LUT: [256]f32 = makeSRGBToLinearLUT();
+pub const SRGB_LUT: [256]f32 = makeSRGBToLinearLUT();
 
 pub fn sRGBInterleavedToPlanarLinear(
     src: []const u8,

@@ -69,7 +69,17 @@ pub fn build(b: *std.Build) void {
     spng.root_module.linkSystemLibrary("c", .{});
     spng.root_module.linkSystemLibrary("m", .{});
     spng.root_module.linkSystemLibrary("z", .{});
-    spng.root_module.addCSourceFiles(.{ .files = &.{"third-party/libspng/spng.c"} });
+    const spng_flags: []const []const u8 = if (target.result.cpu.arch == .x86_64) blk: {
+        if (std.Target.x86.featureSetHas(target.result.cpu.features, .sse4_1))
+            break :blk &.{"-DSPNG_SSE=4"};
+        if (std.Target.x86.featureSetHas(target.result.cpu.features, .ssse3))
+            break :blk &.{"-DSPNG_SSE=3"};
+        break :blk &.{};
+    } else &.{};
+    spng.root_module.addCSourceFiles(.{
+        .files = &.{"third-party/libspng/spng.c"},
+        .flags = spng_flags,
+    });
     spng.root_module.addIncludePath(b.path("third-party/"));
 
     const c_headers = b.addTranslateC(.{
