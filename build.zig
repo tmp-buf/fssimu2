@@ -1,6 +1,9 @@
 const std = @import("std");
 
 fn getVersionString(b: *std.Build) ![]const u8 {
+    // The result depends on git state the configure cache cannot see; without
+    // this, `zig build` keeps embedding the version from an older commit.
+    b.graph.poisonCache();
     const allocator = b.allocator;
     const command = [_][]const u8{ "git", "describe", "--tags", "--always" };
     const result = std.process.run(allocator, b.graph.io, .{
