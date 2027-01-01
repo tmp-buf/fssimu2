@@ -63,7 +63,7 @@ scripts/validate.py --custom ./zig-out/bin/fssimu2 /path/to/gb82-image-set/png/*
 
 ### Requirements
 
-- [Zig](https://ziglang.org/download/) `0.17.x`
+- [Zig](https://ziglang.org/download/) `0.17.1` or a later 0.17 release
 - [libjpeg-turbo](https://libjpeg-turbo.org), [libwebp](https://chromium.googlesource.com/webm/libwebp), [libavif](https://github.com/AOMediaCodec/libavif), [libjxl](https://github.com/libjxl/libjxl), [zlib](https://zlib.net)
 
 ### Build
