@@ -96,9 +96,21 @@ pub fn loadJPEG(allocator: std.mem.Allocator, sys_io: std.Io, path: []const u8) 
     };
 }
 
+/// Rounds 16 samples at once. Explicit SIMD because Zig 0.17 disables LLVM's loop vectorizer.
+inline fn round16x16(v: @Vector(16, u16)) @Vector(16, u8) {
+    const V = @Vector(16, u32);
+    return @intCast((@as(V, v) * @as(V, @splat(255)) + @as(V, @splat(32767))) / @as(V, @splat(65535)));
+}
+
+inline fn round16(v: u16) u8 {
+    return @intCast((@as(u32, v) * 255 + 32767) / 65535);
+}
+
 fn round16To8(allocator: std.mem.Allocator, src: []const u16) ![]u8 {
     const out = try allocator.alloc(u8, src.len);
-    for (src, out) |v, *o| o.* = @intCast((@as(u32, v) * 255 + 32767) / 65535);
+    var i: usize = 0;
+    while (i + 16 <= src.len) : (i += 16) out[i..][0..16].* = round16x16(src[i..][0..16].*);
+    for (src[i..], out[i..]) |v, *o| o.* = round16(v);
     return out;
 }
 
@@ -111,12 +123,35 @@ test round16To8 {
 fn round16RgbaToRgb8(allocator: std.mem.Allocator, src: []const u16) ![]u8 {
     const pixels = src.len / 4;
     const out = try allocator.alloc(u8, pixels * 3);
-    for (0..pixels) |i| {
-        out[i * 3 + 0] = @intCast((@as(u32, src[i * 4 + 0]) * 255 + 32767) / 65535);
-        out[i * 3 + 1] = @intCast((@as(u32, src[i * 4 + 1]) * 255 + 32767) / 65535);
-        out[i * 3 + 2] = @intCast((@as(u32, src[i * 4 + 2]) * 255 + 32767) / 65535);
+    const drop_alpha = [12]i32{ 0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14 };
+    var i: usize = 0;
+    while (i + 4 <= pixels) : (i += 4) {
+        const px = round16x16(src[i * 4 ..][0..16].*);
+        out[i * 3 ..][0..12].* = @shuffle(u8, px, undefined, drop_alpha);
+    }
+    while (i < pixels) : (i += 1) {
+        inline for (0..3) |k| out[i * 3 + k] = round16(src[i * 4 + k]);
     }
     return out;
+}
+
+test "16-bit rounding matches scalar for every value" {
+    const a = std.testing.allocator;
+    // 65539 samples / 16387 pixels: neither is a multiple of the vector width.
+    const src = try a.alloc(u16, 65539 + 9);
+    defer a.free(src);
+    for (src, 0..) |*v, i| v.* = @truncate(i);
+
+    const flat = try round16To8(a, src[0..65539]);
+    defer a.free(flat);
+    for (src[0..65539], flat) |v, o| try std.testing.expectEqual(round16(v), o);
+
+    const rgb = try round16RgbaToRgb8(a, src);
+    defer a.free(rgb);
+    try std.testing.expectEqual(src.len / 4 * 3, rgb.len);
+    for (0..src.len / 4) |p| {
+        for (0..3) |k| try std.testing.expectEqual(round16(src[p * 4 + k]), rgb[p * 3 + k]);
+    }
 }
 
 pub fn loadPNG(allocator: std.mem.Allocator, sys_io: std.Io, path: []const u8) !Image {
