@@ -46,7 +46,7 @@ pub fn build(b: *std.Build) void {
     const options = b.addOptions();
     const version = getVersionString(b) catch "unknown";
     options.addOption([]const u8, "version", version);
-    const strip: bool = if (optimize == std.builtin.OptimizeMode.ReleaseFast) true else false;
+    const strip: bool = if (optimize == std.lang.Optimize.fast) true else false;
 
     // simpleimgio
     const simpleimgio = b.dependency("simpleimgio", .{

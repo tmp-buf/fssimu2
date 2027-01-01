@@ -841,7 +841,7 @@ fn savePNG(sys_io: std.Io, path: []const u8, rgba_data: []const u8, width: u32, 
 fn convertRgba32RowToBgra(dst: []u8, src: []const u32) void {
     const n = src.len;
     var i: usize = 0;
-    if (comptime builtin.cpu.arch.endian() == .little) {
+    if (comptime builtin.target.cpu.arch.endian() == .little) {
         const src_bytes = std.mem.sliceAsBytes(src);
         const mask = @Vector(32, i32){
             2,  1,  0,  3,  6,  5,  4,  7,
@@ -914,7 +914,7 @@ pub fn saveErrorMap(allocator: std.mem.Allocator, sys_io: std.Io, path: []const 
         try saveTargaFromRgba32(allocator, sys_io, path, error_map[0..pixels], @intCast(width), @intCast(height));
     } else {
         // On little-endian targets, packed 0xAABBGGRR u32 pixels already have RGBA byte order.
-        if (comptime builtin.cpu.arch.endian() == .little) {
+        if (comptime builtin.target.cpu.arch.endian() == .little) {
             try savePNG(sys_io, path, std.mem.sliceAsBytes(error_map[0..pixels]), width, height);
             return;
         }

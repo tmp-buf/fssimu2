@@ -32,8 +32,8 @@ const U8x4 = @Vector(4, u8);
 /// Store the scale 1..4 linear-RGB pyramid in f16 whenever hardware f16<->f32
 /// conversion is available (x86_64 F16C or AArch64 FP16). SRGB_LUT is already
 /// f16-rounded, so this halves pyramid memory, L3 traffic, and page faults.
-const has_fast_f16 = (builtin.cpu.arch == .x86_64 and std.Target.x86.featureSetHas(builtin.cpu.features, .f16c)) or
-    (builtin.cpu.arch == .aarch64 and std.Target.aarch64.featureSetHas(builtin.cpu.features, .fp_armv8));
+const has_fast_f16 = (builtin.target.cpu.arch == .x86_64 and std.Target.x86.featureSetHas(builtin.target.cpu.features, .f16c)) or
+    (builtin.target.cpu.arch == .aarch64 and std.Target.aarch64.featureSetHas(builtin.target.cpu.features, .fp_armv8));
 const PyrT = if (has_fast_f16) f16 else f32;
 
 /// Width of each horizontal cache tile. Must be even and a multiple of 16.
@@ -484,7 +484,7 @@ const Barrier = struct {
         if (self.arrived.fetchAdd(1, .acq_rel) + 1 == self.total) {
             self.arrived.store(0, .monotonic);
             self.generation.store(gen +% 1, .release);
-            if (comptime builtin.os.tag == .linux) {
+            if (comptime builtin.target.os.tag == .linux) {
                 _ = std.os.linux.futex_3arg(
                     &self.generation.raw,
                     .{ .cmd = .WAKE, .private = true },
@@ -497,7 +497,7 @@ const Barrier = struct {
                 if (spins < 256) {
                     std.atomic.spinLoopHint();
                     spins += 1;
-                } else if (comptime builtin.os.tag == .linux) {
+                } else if (comptime builtin.target.os.tag == .linux) {
                     _ = std.os.linux.futex_4arg(
                         &self.generation.raw,
                         .{ .cmd = .WAIT, .private = true },
@@ -553,7 +553,7 @@ inline fn storeF32x8(dst: []f32, index: usize, value: F32x8) void {
 /// Fast division in F32x8: uses hardware reciprocal + 1 Newton-Raphson step (~23-bit
 /// precision) on AVX x86_64, falling back to exact `/` on other targets.
 inline fn fastDiv(num: F32x8, den: F32x8) F32x8 {
-    if (comptime builtin.zig_backend == .stage2_llvm and builtin.cpu.arch == .x86_64 and std.Target.x86.featureSetHas(builtin.cpu.features, .avx)) {
+    if (comptime builtin.zig_backend == .stage2_llvm and builtin.target.cpu.arch == .x86_64 and std.Target.x86.featureSetHas(builtin.target.cpu.features, .avx)) {
         const r = asm ("vrcpps %[x], %[r]"
             : [r] "=x" (-> F32x8),
             : [x] "x" (den),
@@ -820,7 +820,7 @@ const K_M22 = V10 - K_M20 - K_M21;
 const OPSIN_ABSORBANCE_BIAS: f32 = K_D0;
 const ABSORBANCE_BIAS: f32 = -K_D1;
 
-const has_avx2_asm = builtin.zig_backend == .stage2_llvm and builtin.cpu.arch == .x86_64 and std.Target.x86.featureSetHas(builtin.cpu.features, .avx2);
+const has_avx2_asm = builtin.zig_backend == .stage2_llvm and builtin.target.cpu.arch == .x86_64 and std.Target.x86.featureSetHas(builtin.target.cpu.features, .avx2);
 
 const CBRT_EXP_LO: F32x8 = .{
     math.pow(f32, 2.0, -15.0 / 3.0),
